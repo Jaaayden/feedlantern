@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.12.4 — 2026-12-17
+
+### 性能优化
+
+- **预编译服务端运行时**：Docker 镜像改为直接运行 `node dist-server/index.js`（由 `esbuild` 打包服务端 ESM），运行期不再驻留 `tsx` 与 `esbuild` 子进程，显著降低常驻内存并加快启动速度；默认 `docker-compose.yml` 增加 `NODE_OPTIONS=--max-old-space-size=256` 与 `BROWSER_IDLE_MS=30000`。
+- **静态页面 HTTP 直连快速路径**：新增基于 `htmlparser2` + `css-select` 的静态 HTML 提取器与严格一致性校验（title/link/description/image/absolute date + 编码识别 + gzip/br 解压炸弹防护），验证与 Chromium 结果一致后后续刷新跳过启动浏览器，静态失败或结果变化自动无缝回退 Chromium。
+- **Chromium 内存与抓源网络节流**：后台抓源上下文屏蔽 `image`/`media`/`font` 请求（保留交互预览与规则探测完整资源加载），补充无头低内存参数并将默认浏览器空闲关闭缩短至 30 秒。
+- **按需唤醒与 SQLite 调优**：将 `TranslationWorker`（事件唤醒 + 冷却退避）与 `NotificationWorker` 的固定轮询改为按下次到期时间 `setTimeout` 调度；为 SQLite 启用 `synchronous=NORMAL`、8 MB 页缓存、内存临时存储与 `compact()` 时的 `wal_checkpoint(PASSIVE)` / `optimize`。
+
+### 升级提示
+
+- 可从 v0.12.3 直接更新，没有数据库迁移，schema 仍是 25。
+- 服务端与 CLI 同步更新到 0.12.4；版本镜像为 `ghcr.io/jaaayden/feedlantern:0.12.4`。
+
 ## v0.12.3 — 2026-12-17
 
 ### 改进
