@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.12.3 — 2026-12-17
+
+### 改进
+
+- 聚合订阅：RSS 2.0 与 Atom 1.0 输出现在会为每条条目补充标准 `<source>` 元素（RSS 为 `<source url="...">成员名称</source>`，Atom 为 `<source><id>...</id><title type="text">成员名称</title><link .../></source>`），并继续保留 `<category>`。阅读器与下游机器人可以直接展示每条文章所属的子订阅来源，同时 `<source>` 的链接仅使用成员订阅的公开源站地址（忽略或不含 HTTP 凭据的源站 URL，不合规时回退到站点根地址），不会泄露私有 `/feeds/:id/:token.xml` 密钥地址。
+
+### 升级提示
+
+- 可从 v0.12.2 直接更新，没有数据库迁移，schema 仍是 25。
+- 服务端与 CLI 同步更新到 0.12.3；版本镜像为 `ghcr.io/jaaayden/feedlantern:0.12.3`。
+
 ## v0.12.2 — 2026-11-15
 
 ### 修复
