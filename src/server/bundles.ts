@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { BUNDLE_DEDUPE_DEFAULT, translationEnabled, type Bundle, type BundleDedupe, type BundleFilter, type BundleItemRef, type BundleMergeGroup, type BundlePreview, type Feed, type FeedFormat, type FeedItem } from '../shared/types.js';
-import { escapeXml, feedLanguage, feedLanguageTag, fixedDate, isoDate, jsonFeedItem, publishedItems, renderAtomEntry, renderRssItem, safeJson } from './rss.js';
+import { escapeXml, feedLanguage, feedLanguageTag, fixedDate, isoDate, jsonFeedItem, publishedItems, renderAtomEntry, renderRssItem, safeJson, validHttpUrl } from './rss.js';
 import { duplicateReason, findWinners, type DedupeItem } from './bundle-dedupe.js';
 import { evaluateFilter, itemFields, type Verdict } from './feed-output.js';
 import { tl } from './i18n.js';
@@ -137,11 +137,15 @@ function ttl(members: BundleMember[]): number {
   return Math.max(1, Math.round(members.length ? Math.min(...members.map(member => member.feed.intervalMinutes)) : 60));
 }
 
+/** Public source URL for `<source>`: uses the member's own site/source URL, never its private FeedLantern feed token URL. */
+function bundleSourceUrl(feed: Feed, siteUrl: string): string {
+  return validHttpUrl(feed.url) ?? validHttpUrl(siteUrl) ?? siteUrl;
+}
+
 /**
- * RSS 2.0. The member is named with `<category>` rather than `<source>`:
- * `<source>` requires a URL of the member's own feed, which would either leak
- * that feed's secret address or point at a web page that is not a feed, while
- * readers widely show categories as tags that can be filtered on.
+ * RSS 2.0. Each entry identifies its member feed with `<source url="...">`
+ * (using the member's public source URL so its private FeedLantern feed token
+ * is never leaked) alongside `<category>` for readers that filter by category.
  */
 export function renderBundleRss(bundle: Bundle, members: BundleMember[], bundleUrl: string, siteUrl: string, entries = mergeBundleItems(members, bundle)): string {
   const language = sharedLanguage(members);
@@ -157,13 +161,13 @@ export function renderBundleRss(bundle: Bundle, members: BundleMember[], bundleU
     '<generator>FeedLantern</generator>',
     language ? `<language>${feedLanguage(language)}</language>` : '',
     `<ttl>${ttl(members)}</ttl>`,
-    entries.map(({ feed, item }) => renderRssItem(feed, item, `<category>${escapeXml(feed.name)}</category>`)).join(''),
+    entries.map(({ feed, item }) => renderRssItem(feed, item, `<source url="${escapeXml(bundleSourceUrl(feed, siteUrl))}">${escapeXml(feed.name)}</source><category>${escapeXml(feed.name)}</category>`)).join(''),
     '</channel>',
     '</rss>',
   ].join('');
 }
 
-/** Atom 1.0 with the same entries; the member is an `atom:category`. */
+/** Atom 1.0 with the same entries; each member is identified via `atom:source` and `atom:category`. */
 export function renderBundleAtom(bundle: Bundle, members: BundleMember[], bundleUrl: string, siteUrl: string, entries = mergeBundleItems(members, bundle)): string {
   const language = sharedLanguage(members);
   return [
@@ -177,7 +181,11 @@ export function renderBundleAtom(bundle: Bundle, members: BundleMember[], bundle
     `<link rel="alternate" type="text/html" href="${escapeXml(siteUrl)}"/>`,
     '<author><name>FeedLantern</name></author>',
     '<generator>FeedLantern</generator>',
-    entries.map(({ feed, item }) => renderAtomEntry(feed, item, `<category term="${escapeXml(feed.name)}"/>`)).join(''),
+    entries.map(({ feed, item }) => {
+      const url = validHttpUrl(feed.url);
+      const source = `<source><id>${escapeXml(`urn:feedlantern:feed:${feed.id}`)}</id><title type="text">${escapeXml(feed.name)}</title>${url ? `<link rel="alternate" type="text/html" href="${escapeXml(url)}"/>` : ''}</source>`;
+      return renderAtomEntry(feed, item, `${source}<category term="${escapeXml(feed.name)}"/>`);
+    }).join(''),
     '</feed>',
   ].join('');
 }

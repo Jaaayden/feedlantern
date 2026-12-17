@@ -41,20 +41,25 @@ test('翻译成员只贡献已完成翻译的条目，与该订阅自己的 RSS 
   assert.deepEqual(merged.map(entry => entry.item.id), ['done']);
 });
 
-test('聚合 RSS 用 category 注明来源，复用单个订阅的条目输出', () => {
+test('聚合 RSS 用 source 与 category 注明来源（不泄露私有地址），复用单个订阅的条目输出', () => {
   const xml = renderBundleRss(bundle, [
     { feed: base, items: [item('a1', 'https://x.test/1', '2026-01-03T00:00:00.000Z', '2026-01-03T00:00:00.000Z', { description: '<b>摘要</b>' })] },
-    { feed: { ...base, id: 'feed_b', name: 'Beta <B>', intervalMinutes: 15 }, items: [] },
+    { feed: { ...base, id: 'feed_b', name: 'Beta <B>', url: 'https://user:pass@b.test/private', intervalMinutes: 15 }, items: [item('b1', 'https://x.test/2', '2026-01-02T00:00:00.000Z', '2026-01-02T00:00:00.000Z')] },
   ], 'https://rss.test/bundles/bundle_x/token.xml', 'https://rss.test/');
   const channel = new XMLParser({ ignoreAttributes: false }).parse(xml).rss.channel;
   assert.equal(channel.title, '晨读 & 周末');
   assert.equal(channel.ttl, 15);
   assert.match(channel.description, /2 个订阅/);
   assert.equal(channel['atom:link']['@_href'], 'https://rss.test/bundles/bundle_x/token.xml');
-  assert.equal(channel.item.category, 'Alpha');
-  assert.equal(channel.item.guid['#text'], 'a1');
+  assert.equal(channel.item[0].source['#text'], 'Alpha');
+  assert.equal(channel.item[0].source['@_url'], 'https://a.test/');
+  assert.equal(channel.item[0].category, 'Alpha');
+  assert.equal(channel.item[0].guid['#text'], 'a1');
+  assert.equal(channel.item[1].source['#text'], 'Beta <B>');
+  assert.equal(channel.item[1].source['@_url'], 'https://rss.test/', 'credentialed URLs fall back to siteUrl');
+  assert.equal(channel.item[1].category, 'Beta <B>');
   assert.ok(xml.includes('&lt;b&gt;摘要&lt;/b&gt;'), 'website summaries stay escaped text, exactly as in the member feed');
-  assert.ok(!xml.includes('<source'));
+  assert.ok(!xml.includes('user:pass') && !xml.includes('/feeds/'));
 });
 
 test('聚合订阅 API：仅限本人订阅、只读输出、暂停仍输出、删除自动移出、轮换密钥和停用所有者', async () => {
@@ -248,6 +253,9 @@ test('聚合的 Atom 与 JSON Feed 地址共用密钥，内容与来源一致；
     assert.match(String(atom.headers['content-type']), /application\/atom\+xml/);
     const feed = new XMLParser({ ignoreAttributes: false }).parse(atom.body).feed;
     assert.equal(feed.title['#text'], '令牌聚合');
+    assert.equal(feed.entry.source.id, `urn:feedlantern:feed:${one.feed.id}`);
+    assert.equal(feed.entry.source.title['#text'], 'One');
+    assert.equal(feed.entry.source.link['@_href'], 'https://a.test/list');
     assert.equal(feed.entry.category['@_term'], 'One');
     const json = await app.inject({ url: path.replace(/\.xml$/, '.json') });
     assert.match(String(json.headers['content-type']), /application\/feed\+json/);
