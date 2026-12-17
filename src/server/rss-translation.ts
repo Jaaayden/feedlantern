@@ -76,6 +76,8 @@ interface TranslationBody { actorId?: string; sourceTitle?: string; html: string
 interface Job { owner_id: string; item_id: string; feed_id: string; revision: string; attempts: number; body_json: string; title: string; link: string; provider?: string; target_language?: string }
 
 export class RssTranslations {
+  private wakeListeners = new Set<() => void>();
+  private wakePending = false;
   constructor(private db: DatabaseSync, private userSignal: (id: string) => AbortSignal = () => new AbortController().signal) {
     db.exec(`CREATE TABLE IF NOT EXISTS rss_sources (feed_id TEXT PRIMARY KEY REFERENCES feeds(id) ON DELETE CASCADE, etag TEXT, modified TEXT, seen_json TEXT NOT NULL DEFAULT '[]');
       CREATE TABLE IF NOT EXISTS translations (
@@ -88,6 +90,18 @@ export class RssTranslations {
       CREATE TABLE IF NOT EXISTS translation_events (id INTEGER PRIMARY KEY AUTOINCREMENT, feed_id TEXT NOT NULL REFERENCES feeds(id) ON DELETE CASCADE, item_id TEXT, at INTEGER NOT NULL, message TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS translation_events_feed ON translation_events(feed_id,id);
       CREATE TABLE IF NOT EXISTS translation_cache (key TEXT PRIMARY KEY, text TEXT NOT NULL, touched_at INTEGER NOT NULL);`);
+  }
+  onWake(listener: () => void): () => void {
+    this.wakeListeners.add(listener);
+    return () => { this.wakeListeners.delete(listener); };
+  }
+  private notifyWake(): void {
+    if (this.wakePending || !this.wakeListeners.size) return;
+    this.wakePending = true;
+    queueMicrotask(() => {
+      this.wakePending = false;
+      for (const listener of this.wakeListeners) listener();
+    });
   }
   /** Stored in the feed owner's language; the server log is in English. */
   event(job: Job, text: LocalizedText): void {
@@ -104,6 +118,7 @@ export class RssTranslations {
   }
   syncWebsite(feed: Feed): void {
     if (isFeedSource(feed) || !translationEnabled(feed)) return;
+    let queued = false;
     for (const row of this.db.prepare('SELECT id,title,description,image,link FROM feed_items WHERE feed_id=?').all(feed.id)) {
       const html = sanitizeDescription(row.description ? String(row.description) : undefined, String(row.link), row.image ? String(row.image) : undefined);
       const previous = this.db.prepare('SELECT body_json FROM translations WHERE item_id=?').get(row.id);
@@ -113,7 +128,9 @@ export class RssTranslations {
       this.db.prepare(`INSERT INTO translations(item_id,feed_id,revision,body_json) VALUES (?,?,?,?)
         ON CONFLICT(item_id) DO UPDATE SET revision=excluded.revision,body_json=excluded.body_json,status='pending',attempts=0,next_at=0,error=NULL
         WHERE translations.revision!=excluded.revision`).run(String(row.id), feed.id, revision, JSON.stringify({ html, sourceTitle: String(row.title) }));
+      queued = true;
     }
+    if (queued) this.notifyWake();
   }
   sourceState(id: string): { etag?: string; modified?: string } {
     const row = this.db.prepare('SELECT etag,modified FROM rss_sources WHERE feed_id=?').get(id);
@@ -132,6 +149,7 @@ export class RssTranslations {
   resetSource(id: string): void { this.db.prepare('DELETE FROM rss_sources WHERE feed_id=?').run(id); }
   upsert(feed: Feed, items: SourceItem[]): { itemCount: number; newItemCount: number } {
     let newItemCount = 0;
+    let queued = false;
     for (const item of items) {
       const existing = this.db.prepare('SELECT id,title,description FROM feed_items WHERE feed_id=? AND normalized_key=?').get(feed.id, item.key);
       const id = existing ? String(existing.id) : `item_${randomUUID()}`;
@@ -143,11 +161,15 @@ export class RssTranslations {
       } else {
         this.db.prepare('UPDATE feed_items SET title=?,link=?,description=?,image=?,published_at=COALESCE(?,published_at) WHERE id=?').run(item.title, item.link, item.html, item.image ?? null, item.publishedAt ?? null, id);
       }
-      if (changed) this.db.prepare(`INSERT INTO translations(item_id,feed_id,revision,body_json) VALUES (?,?,?,?)
-        ON CONFLICT(item_id) DO UPDATE SET revision=excluded.revision,body_json=excluded.body_json,status='pending',attempts=0,next_at=0,error=NULL`)
-        .run(id, feed.id, randomUUID(), JSON.stringify({ html: item.html }));
+      if (changed) {
+        this.db.prepare(`INSERT INTO translations(item_id,feed_id,revision,body_json) VALUES (?,?,?,?)
+          ON CONFLICT(item_id) DO UPDATE SET revision=excluded.revision,body_json=excluded.body_json,status='pending',attempts=0,next_at=0,error=NULL`)
+          .run(id, feed.id, randomUUID(), JSON.stringify({ html: item.html }));
+        queued = true;
+      }
     }
     this.db.prepare('DELETE FROM feed_items WHERE feed_id=? AND id NOT IN (SELECT id FROM feed_items WHERE feed_id=? ORDER BY first_seen_at DESC,rowid ASC LIMIT ?)').run(feed.id, feed.id, storedItemLimit(feed));
+    if (queued) this.notifyWake();
     return { itemCount: items.length, newItemCount };
   }
   decorate(feed: Feed, items: FeedItem[]): FeedItem[] {
@@ -181,6 +203,7 @@ export class RssTranslations {
   }
   retry(id: string, actorId?: string): void {
     this.db.prepare("UPDATE translations SET status='pending',attempts=0,next_at=0,error=NULL,revision=?,body_json=json_set(body_json,'$.actorId',?) WHERE feed_id=? AND status!='success'").run(randomUUID(), actorId ?? null, id);
+    this.notifyWake();
   }
   suspendActor(id: string): void {
     this.db.prepare("UPDATE translations SET revision=?,status=CASE WHEN status='running' THEN 'pending' ELSE status END WHERE json_extract(body_json,'$.actorId')=? AND status IN ('pending','running')").run(randomUUID(), id);
@@ -191,6 +214,7 @@ export class RssTranslations {
   /** A new service or target language: every article is translated again (cache hits stay free). */
   retranslate(id: string): void {
     this.db.prepare("UPDATE translations SET revision=?,status='pending',attempts=0,next_at=0,error=NULL WHERE feed_id=?").run(randomUUID(), id);
+    this.notifyWake();
   }
   invalidate(id: string): void {
     this.db.prepare("UPDATE translations SET revision=?,status=CASE WHEN status='running' THEN 'pending' ELSE status END WHERE feed_id=?").run(randomUUID(), id);
@@ -215,6 +239,12 @@ export class RssTranslations {
     const attempts = job.attempts + (interrupted ? 0 : 1);
     this.db.prepare('UPDATE translations SET status=?,attempts=?,next_at=?,error=? WHERE item_id=? AND revision=?')
       .run(attempts >= 3 ? 'failed' : 'pending', attempts, interrupted ? 0 : Date.now() + Math.max(retryMs, attempts === 1 ? 60_000 : 300_000), interrupted ? null : message, job.item_id, job.revision);
+  }
+  /** Earliest due timestamp (ms) among pending jobs of enabled owners, or `null` when idle. */
+  nextDueAt(): number | null {
+    const row = this.db.prepare(`SELECT MIN(t.next_at) AS due FROM translations t JOIN feeds f ON f.id=t.feed_id LEFT JOIN users u ON u.id=f.owner_id
+      WHERE t.status='pending' AND COALESCE(u.enabled,1)=1`).get();
+    return row?.due !== null && row?.due !== undefined ? Number(row.due) : null;
   }
   cached(text: string, namespace = DEFAULT_CACHE_NAMESPACE): string | undefined {
     const key = digest(`${namespace}:${text}`);
@@ -311,6 +341,7 @@ const providers: TranslationProviderId[] = ['google', 'deepl', 'openai'];
 export class TranslationWorker {
   private stopped = true;
   private timer?: NodeJS.Timeout;
+  private unsubWake?: () => void;
   private active = new Map<Promise<void>, TranslationProviderId>();
   private controller = new AbortController();
   private gates = new Map<TranslationProviderId, Gate>();
@@ -348,7 +379,28 @@ export class TranslationWorker {
     if (!this.stopped) return;
     this.stopped = false; this.controller = new AbortController();
     for (const gate of this.gates.values()) gate.nextLaunch = 0;
-    this.store.recover(); this.timer = setInterval(() => this.wake(), 1000); this.timer.unref(); this.wake();
+    this.unsubWake?.();
+    this.unsubWake = this.store.onWake(() => this.wake());
+    this.store.recover(); this.wake();
+  }
+  private scheduleWake(): void {
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
+    if (this.stopped) return;
+    const now = Date.now();
+    let delayMs = 60_000;
+    const due = this.store.nextDueAt();
+    if (due !== null) {
+      const settings = this.settings();
+      const cooldowns = providers
+        .filter(provider => this.gate(provider).cooldownUntil > now || this.articles(provider) >= providerRate(settings, provider).concurrency)
+        .map(provider => this.gate(provider).cooldownUntil);
+      const activeCooldowns = cooldowns.filter(ts => ts > now);
+      const readyCooldown = cooldowns.length === providers.length && activeCooldowns.length > 0 ? Math.min(...activeCooldowns) : 0;
+      const target = Math.max(due, readyCooldown || 0);
+      delayMs = Math.min(60_000, Math.max(100, target - now));
+    }
+    this.timer = setTimeout(() => { this.timer = undefined; this.wake(); }, delayMs);
+    this.timer.unref();
   }
   wake(): void {
     if (this.stopped) return;
@@ -368,6 +420,7 @@ export class TranslationWorker {
       });
       this.active.set(work, provider);
     }
+    this.scheduleWake();
   }
   private segment(text: string, signal: AbortSignal, ownerId: string, engine: TranslationEngine): Promise<string> {
     signal.throwIfAborted();
@@ -478,7 +531,8 @@ export class TranslationWorker {
   retry(): void { this.wake(); }
   async stop(): Promise<void> {
     this.stopped = true;
-    if (this.timer) clearInterval(this.timer);
+    this.unsubWake?.(); this.unsubWake = undefined;
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
     for (const gate of this.gates.values()) { if (gate.timer) clearTimeout(gate.timer); gate.timer = undefined; }
     this.controller.abort();
     for (const gate of this.gates.values()) for (const pending of gate.queue.splice(0)) pending.reject(this.controller.signal.reason);

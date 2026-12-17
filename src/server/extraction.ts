@@ -94,11 +94,11 @@ const EXTRACTION_SCRIPT = String.raw`(payload) => {
   });
 }`;
 
-function cleanText(value: string | null | undefined): string {
+export function cleanText(value: string | null | undefined): string {
   return (value ?? '').replace(/\s+/g, ' ').trim();
 }
 
-function httpUrl(value: string | undefined, baseUrl: string): string | undefined {
+export function httpUrl(value: string | undefined, baseUrl: string): string | undefined {
   if (!value) return undefined;
   try {
     const parsed = new URL(value, baseUrl);
@@ -110,7 +110,7 @@ function httpUrl(value: string | undefined, baseUrl: string): string | undefined
   }
 }
 
-function assertRules(rules: SelectionRules): void {
+export function assertRules(rules: SelectionRules): void {
   if (!rules || typeof rules !== 'object') throw new ExtractionError(msg('extract.rulesEmpty'));
   for (const [name, selector] of Object.entries(rules)) {
     if (selector !== undefined && typeof selector !== 'string') {

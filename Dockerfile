@@ -22,6 +22,7 @@ RUN pnpm install --prod --frozen-lockfile \
     && rm -rf /var/lib/apt/lists/* /root/.cache /root/.local/share/pnpm/store /root/.npm \
     && mkdir -p /app/data && chown node:node /app/data
 COPY --from=build /app/dist ./dist
+COPY --from=build /app/dist-server ./dist-server
 COPY --from=build /app/packages/cli/dist ./packages/cli/dist
 COPY src ./src
 COPY scripts ./scripts
@@ -30,5 +31,5 @@ USER node
 EXPOSE 4321
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
   CMD ["node", "-e", "fetch('http://127.0.0.1:4321/api/auth/status').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-# Run node directly (no pnpm/tsx wrapper processes) so SIGTERM reaches the app.
-CMD ["node", "--import", "tsx", "src/server/index.ts"]
+# Run compiled ESM directly so neither tsx nor esbuild stays resident at runtime.
+CMD ["node", "dist-server/index.js"]

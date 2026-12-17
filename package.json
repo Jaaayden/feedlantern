@@ -11,7 +11,8 @@
   "packageManager": "pnpm@11.25.0",
   "scripts": {
     "dev": "concurrently -k 'tsx watch --env-file-if-exists=.env scripts/dev-server.ts' 'vite --host 127.0.0.1'",
-    "build": "tsc --noEmit && vite build && pnpm --dir packages/cli build",
+    "build": "tsc --noEmit && vite build && pnpm run build:server && pnpm --dir packages/cli build",
+    "build:server": "pnpm --dir packages/cli exec esbuild ../../src/server/index.ts ../../src/server/reset-password.ts --bundle --platform=node --target=node24 --format=esm --packages=external --splitting --outdir=../../dist-server --log-level=warning",
     "start": "node --import tsx --env-file-if-exists=.env src/server/index.ts",
     "admin:reset": "node --import tsx --env-file-if-exists=.env src/server/reset-password.ts",
     "typecheck": "tsc --noEmit",
@@ -22,6 +23,7 @@
   "dependencies": {
     "@fastify/cookie": "^11.1.3",
     "@fastify/static": "^10.1.6",
+    "css-select": "^7.0.0",
     "dom-serializer": "^3.1.1",
     "fast-xml-parser": "^5.11.2",
     "fastify": "^5.12.7",

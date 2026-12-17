@@ -3,6 +3,8 @@ import { request as httpsRequest } from 'node:https';
 import { isIP, type Socket } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
 import { createHash } from 'node:crypto';
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
+import { Transform } from 'node:stream';
 import { XMLParser, XMLValidator } from 'fast-xml-parser';
 import sanitizeHtml from 'sanitize-html';
 import { NetworkPolicy } from './network.js';
@@ -125,12 +127,60 @@ export function parseSource(xml: string, base: string): SourceResult {
 }
 
 export interface RawResponse { status: number; location?: string; body: string; etag?: string; modified?: string; contentType?: string; retryAfter?: string; rateLimit?: string }
+export interface RawBufferResponse { status: number; location?: string; body: Buffer; etag?: string; modified?: string; contentType?: string; retryAfter?: string; rateLimit?: string; url: string }
+
+function readResponseBuffer(res: import('node:http').IncomingMessage, maxBytes: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const encoding = firstHeader(res.headers['content-encoding'])?.split(',')[0]?.trim().toLowerCase();
+    const decoder: Transform | undefined = encoding === 'gzip' || encoding === 'x-gzip' ? createGunzip()
+      : encoding === 'deflate' ? createInflate()
+      : encoding === 'br' ? createBrotliDecompress()
+      : undefined;
+    const chunks: Buffer[] = [];
+    let compressedSize = 0;
+    let decodedSize = 0;
+    let settled = false;
+    const fail = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      decoder?.destroy();
+      res.destroy();
+      reject(error);
+    };
+    const sizeLimit = () => new SourceTooLargeError(msg('rss.tooLarge', { size: `${Math.round(maxBytes / 1_000_000)} MB` }));
+    res.on('error', fail);
+    res.on('data', (chunk: Buffer) => {
+      compressedSize += chunk.length;
+      if (compressedSize > maxBytes) fail(sizeLimit());
+    });
+    if (decoder) {
+      decoder.on('error', fail);
+      decoder.on('data', (chunk: Buffer) => {
+        decodedSize += chunk.length;
+        if (decodedSize > maxBytes) { fail(sizeLimit()); return; }
+        chunks.push(chunk);
+      });
+      decoder.on('end', () => {
+        if (!settled) { settled = true; resolve(Buffer.concat(chunks)); }
+      });
+      res.pipe(decoder);
+    } else {
+      res.on('data', (chunk: Buffer) => {
+        decodedSize += chunk.length;
+        if (!settled && decodedSize <= maxBytes) chunks.push(chunk);
+      });
+      res.on('end', () => {
+        if (!settled) { settled = true; resolve(Buffer.concat(chunks)); }
+      });
+    }
+  });
+}
 
 /**
  * One HTTP request to the checked address, directly or through the feed's
  * upstream proxy. The proxy address passes the same policy as targets.
  */
-async function requestOnce(url: URL, addresses: readonly string[], policy: NetworkPolicy, headers: Record<string, string>, signal: AbortSignal, network?: FetchNetworkOptions, maxBytes = 5_000_000): Promise<RawResponse> {
+async function requestOnceBuffer(url: URL, addresses: readonly string[], policy: NetworkPolicy, headers: Record<string, string>, signal: AbortSignal, network?: FetchNetworkOptions, maxBytes = 5_000_000): Promise<Omit<RawBufferResponse, 'url'>> {
   const port = url.port ? Number(url.port) : url.protocol === 'https:' ? 443 : 80;
   let tunnel: Socket | undefined;
   if (network?.proxy) {
@@ -141,7 +191,7 @@ async function requestOnce(url: URL, addresses: readonly string[], policy: Netwo
   // A direct connection keeps the previous behaviour: the first checked address.
   const address = addresses[0];
   const hostname = url.hostname.replace(/^\[|\]$/g, '');
-  return new Promise<RawResponse>((resolve, reject) => {
+  return new Promise<Omit<RawBufferResponse, 'url'>>((resolve, reject) => {
     const connection = tunnel
       ? { createConnection: () => {
         if (url.protocol !== 'https:') { tunnel!.resume(); return tunnel!; }
@@ -153,10 +203,9 @@ async function requestOnce(url: URL, addresses: readonly string[], policy: Netwo
     const request = (url.protocol === 'https:' ? httpsRequest : httpRequest)(url, {
       signal, headers, ...connection,
     }, res => {
-      const chunks: Buffer[] = []; let size = 0;
-      res.on('error', reject);
-      res.on('data', chunk => { size += chunk.length; if (size > maxBytes) { res.destroy(new SourceTooLargeError(msg('rss.tooLarge', { size: `${Math.round(maxBytes / 1_000_000)} MB` }))); return; } chunks.push(chunk); });
-      res.on('end', () => resolve({ status: res.statusCode ?? 0, location: res.headers.location, body: Buffer.concat(chunks).toString('utf8'), etag: res.headers.etag, modified: res.headers['last-modified'], contentType: res.headers['content-type'], retryAfter: res.headers['retry-after'], rateLimit: firstHeader(res.headers['x-ratelimit-limit']) }));
+      void readResponseBuffer(res, maxBytes).then(body => resolve({
+        status: res.statusCode ?? 0, location: res.headers.location, body, etag: res.headers.etag, modified: res.headers['last-modified'], contentType: res.headers['content-type'], retryAfter: res.headers['retry-after'], rateLimit: firstHeader(res.headers['x-ratelimit-limit']),
+      }), reject);
     });
     request.on('error', error => { tunnel?.destroy(); reject(error); });
     request.end();
@@ -175,9 +224,9 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   ]);
 }
 
-function requestHeaders(target: string, raw: string, network: FetchNetworkOptions | undefined, accept: string): Record<string, string> {
+function requestHeaders(target: string, raw: string, network: FetchNetworkOptions | undefined, accept: string, acceptEncoding = 'identity'): Record<string, string> {
   return {
-    accept, 'accept-encoding': 'identity', 'user-agent': network?.userAgent ?? 'FeedLantern/0.3 RSS',
+    accept, 'accept-encoding': acceptEncoding, 'user-agent': network?.userAgent ?? 'FeedLantern/0.3 RSS',
     ...(network?.referer ? { referer: network.referer } : {}),
     // Custom header values may be secrets; a redirect to another site drops them.
     ...scopedHeaders(network, target, raw),
@@ -190,15 +239,17 @@ export interface RawFetchOptions extends SourceOptions {
   scope?: string;
   /** Response size limit; 5 MB by default. */
   maxBytes?: number;
+  /** Accept-Encoding header sent on the request (`identity` by default). */
+  acceptEncoding?: string;
 }
 
 /**
  * One GET through the network policy, the feed's proxy and DNS settings,
  * following up to five redirects. Every connection is pinned to the
  * policy-checked IP. A timeout names the host that did not answer; a caller
- * abort is passed on. Returns the final address with the response.
+ * abort is passed on. Returns the final address with the raw response bytes.
  */
-export async function fetchRaw(raw: string, base: NetworkPolicy, options: RawFetchOptions): Promise<RawResponse & { url: string }> {
+export async function fetchRawBuffer(raw: string, base: NetworkPolicy, options: RawFetchOptions): Promise<RawBufferResponse> {
   // Through a profile proxy, DNS over HTTPS goes through that proxy too.
   const policy = base.forProxy(options.network?.proxy);
   let target = raw;
@@ -206,13 +257,18 @@ export async function fetchRaw(raw: string, base: NetworkPolicy, options: RawFet
     for (let redirects = 0; redirects <= 5; redirects++) {
       const { url, address, addresses = [address] } = await abortable(policy.resolveForConnection(target), signal);
       signal.throwIfAborted();
-      const headers = { ...requestHeaders(target, options.scope ?? raw, options.network, options.accept), ...(options.etag ? { 'if-none-match': options.etag } : {}), ...(options.modified ? { 'if-modified-since': options.modified } : {}) };
-      const response = await requestOnce(url, addresses, policy, headers, signal, options.network, options.maxBytes);
+      const headers = { ...requestHeaders(target, options.scope ?? raw, options.network, options.accept, options.acceptEncoding), ...(options.etag ? { 'if-none-match': options.etag } : {}), ...(options.modified ? { 'if-modified-since': options.modified } : {}) };
+      const response = await requestOnceBuffer(url, addresses, policy, headers, signal, options.network, options.maxBytes);
       if ([301, 302, 303, 307, 308].includes(response.status) && response.location) { target = new URL(response.location, target).href; continue; }
       return { ...response, url: target };
     }
     throw new LocalizedError(msg('rss.tooManyRedirects'));
   });
+}
+
+export async function fetchRaw(raw: string, base: NetworkPolicy, options: RawFetchOptions): Promise<RawResponse & { url: string }> {
+  const response = await fetchRawBuffer(raw, base, options);
+  return { ...response, body: response.body.toString('utf8') };
 }
 
 /**
@@ -234,8 +290,8 @@ export async function probeTarget(raw: string, base: NetworkPolicy, network: Fet
   const policy = base.forProxy(network?.proxy);
   return withFetchTimeout(SOURCE_TIMEOUT_SECONDS, signal, () => hostOf(raw), !!network?.proxy, async combined => {
     const { url, address, addresses = [address] } = await abortable(policy.resolveForConnection(raw), combined);
-    const response = await requestOnce(url, addresses, policy, requestHeaders(raw, raw, network, 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'), combined, network, 1_000_000).catch(error => {
-      if (error instanceof SourceTooLargeError) return { status: 200, body: '' } as RawResponse;
+    const response = await requestOnceBuffer(url, addresses, policy, requestHeaders(raw, raw, network, 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'), combined, network, 1_000_000).catch(error => {
+      if (error instanceof SourceTooLargeError) return { status: 200, body: Buffer.alloc(0) } as Omit<RawBufferResponse, 'url'>;
       throw error;
     });
     return { status: response.status };

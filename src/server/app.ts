@@ -7,6 +7,7 @@ import { nearestPubmedLimit, pubmedDefaultName, pubmedPmidOf, pubmedRssSource, p
 import { NetworkPolicy, NetworkPolicyError } from './network.js';
 import { networkOptions, parseNetworkProfileInput, type FetchNetworkOptions } from './fetch-options.js';
 import { TranslationError, TranslationWorker, type Translator } from './rss-translation.js';
+import { scrapeStatic, staticParityMatches } from './static-scrape.js';
 import type { BarkSender } from './bark.js';
 import { NotificationWorker, alertTitle, channelsSummary, defaultSenders, ntfySchema, notificationChannelsSchema, telegramSchema, webhookSchema, type ChannelConfigs, type ChannelSender, type NotificationEvent, type NotificationSenders } from './notify.js';
 import { applicationSettingsSchema, settingsFromConfig, applyRuntimeSettings, ncbiSettingsSchema } from './settings.js';
@@ -129,6 +130,8 @@ export interface CreateAppOptions extends ConfigInput {
   ncbiEndpoint?: string;
   /** Test-only: where the PubMed conversion check reads `https://pubmed.ncbi.nlm.nih.gov/rss/…` addresses from. */
   pubmedRssBase?: string;
+  /** Enable HTTP-first static HTML fast path even when a custom `browserService` is injected. */
+  staticScrape?: boolean;
 }
 
 /** How long an identical PubMed preview is answered from memory. */
@@ -156,8 +159,8 @@ function feedUrl(config: ServerConfig, store: Store, id: string): string {
 async function makeBrowserService(config: ServerConfig, injected?: BrowserServiceLike): Promise<BrowserServiceLike> {
   if (injected) return injected;
   const module = await import('./browser.js');
-  const BrowserService = module.BrowserService as new (options: { allowedHosts?: string[]; dnsOverHttps?: boolean; executablePath?: string; backgroundConcurrency?: number }) => BrowserServiceLike;
-  return new BrowserService({ allowedHosts: config.allowedHosts, dnsOverHttps: config.dnsOverHttps, backgroundConcurrency: config.backgroundConcurrency, executablePath: config.browserExecutablePath });
+  const BrowserService = module.BrowserService as new (options: { allowedHosts?: string[]; dnsOverHttps?: boolean; executablePath?: string; backgroundConcurrency?: number; idleTimeoutMs?: number }) => BrowserServiceLike;
+  return new BrowserService({ allowedHosts: config.allowedHosts, dnsOverHttps: config.dnsOverHttps, backgroundConcurrency: config.backgroundConcurrency, executablePath: config.browserExecutablePath, idleTimeoutMs: config.browserIdleMs });
 }
 
 export async function createApp(options: CreateAppOptions = {}): Promise<FastifyInstance> {
@@ -290,6 +293,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     return fetchPubmedSearch(feed.pubmed, fetchPolicy(), ncbi, fetchOptions);
   };
   const refreshInFlight = new Map<string, { promise: Promise<Feed | null>; force: boolean }>();
+  const staticProbe = new Map<string, { signature: string; safe: boolean }>();
+  const staticFastPathEnabled = options.staticScrape ?? !options.browserService;
 
   // Unkeyed mutations form barriers; independent captures share bounded slots.
   const enqueueRefresh = <T,>(operation: () => Promise<T> | T, keys?: string[] | (() => string[])): Promise<T> => {
@@ -361,10 +366,44 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
       // the incremental stop and the page limit, which must not look like a broken rule.
       let firstPage: ExtractedItem[] | undefined;
       const multiPage = !rss && !!feed.pagination && feed.pagination.maxPages > 1;
-      const items = rss ? [] : await browser.scrape({
-        url: feed.url, signal: AbortSignal.any([store.userSignal(feed.ownerId), ...(actorSignal ? [actorSignal] : [])]), cookies: credentialsForFeed(feed), waitMs: feed.waitMs, waitForSelector: feed.waitForSelector, rules: feed.rules, ...(network ? { network } : {}),
-        ...(multiPage ? { pagination: feed.pagination, isKnown: store.knownLinks(feed), onReport: (report: PaginationReport, first: ExtractedItem[]) => { pages = report; firstPage = first; } } : {}),
-      });
+      const canTryStatic = !rss && staticFastPathEnabled && !feed.waitForSelector && !multiPage && !feed.credentialId;
+      const signature = canTryStatic ? JSON.stringify([feed.url, feed.rules, feed.waitMs, feed.waitForSelector, feed.pagination, feed.credentialId, feed.networkProfileId]) : '';
+      const cachedProbe = canTryStatic ? staticProbe.get(feed.id) : undefined;
+      let items: ExtractedItem[] | undefined;
+      if (canTryStatic && cachedProbe?.signature === signature && cachedProbe.safe) {
+        try {
+          const candidate = await scrapeStatic({ url: feed.url, rules: feed.rules, signal: fetchSignal, ...(network ? { network } : {}) }, fetchPolicy());
+          if (candidate.length > 0 && !(feed.rules.date && feed.itemCount > 0 && !candidate.some(item => item.publishedAt))) {
+            items = candidate;
+          } else {
+            staticProbe.delete(feed.id);
+          }
+        } catch {
+          staticProbe.delete(feed.id);
+        }
+      }
+      if (!items) {
+        items = rss ? [] : await browser.scrape({
+          url: feed.url, signal: AbortSignal.any([store.userSignal(feed.ownerId), ...(actorSignal ? [actorSignal] : [])]), cookies: credentialsForFeed(feed), waitMs: feed.waitMs, waitForSelector: feed.waitForSelector, rules: feed.rules, ...(network ? { network } : {}),
+          ...(multiPage ? { pagination: feed.pagination, isKnown: store.knownLinks(feed), onReport: (report: PaginationReport, first: ExtractedItem[]) => { pages = report; firstPage = first; } } : {}),
+        });
+        if (canTryStatic && items.length > 0 && (!cachedProbe || cachedProbe.signature !== signature)) {
+          try {
+            const probeItems = await scrapeStatic({ url: feed.url, rules: feed.rules, signal: fetchSignal, timeoutSeconds: 10, ...(network ? { network } : {}) }, fetchPolicy());
+            if (staticProbe.size >= 1000 && !staticProbe.has(feed.id)) {
+              const oldest = staticProbe.keys().next().value;
+              if (oldest !== undefined) staticProbe.delete(oldest);
+            }
+            staticProbe.set(feed.id, { signature, safe: staticParityMatches(items, probeItems, feed.rules) });
+          } catch {
+            if (staticProbe.size >= 1000 && !staticProbe.has(feed.id)) {
+              const oldest = staticProbe.keys().next().value;
+              if (oldest !== undefined) staticProbe.delete(oldest);
+            }
+            staticProbe.set(feed.id, { signature, safe: false });
+          }
+        }
+      }
       if (!rss && !items.length) throw new LocalizedError(msg('fetch.noItems'));
       if (!stillActive()) { store.history.interrupt(runId); return null; }
       const result = store.transaction(() => {
@@ -1650,7 +1689,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     feedsGuard(request);
     return enqueueRefresh(() => {
       feedsGuard(request);
-      if (!store.deleteFeed(String((request.params as { id: string }).id))) throw new AppError(404, 'error.feedNotFound');
+      const feedId = String((request.params as { id: string }).id);
+      if (!store.deleteFeed(feedId)) throw new AppError(404, 'error.feedNotFound');
+      staticProbe.delete(feedId);
       notifier.wake();
       return { ok: true };
     });

@@ -241,6 +241,14 @@ export class FetchHistory {
     return { id: String(row.id), alertId: String(row.alert_id), channel: row.channel as NotificationChannel, feedId: String(row.feed_id), body: String(row.body), attempts: Number(row.attempts), kind: String(row.kind), payload };
   }
 
+  /** Earliest `next_attempt_at` timestamp (ms) of a pending delivery whose owner is enabled, or `null` when idle. */
+  nextAlertDueAt(): number | null {
+    const row = this.db.prepare(`SELECT MIN(d.next_attempt_at) AS due FROM fetch_alert_deliveries d JOIN fetch_alerts a ON a.id=d.alert_id
+      JOIN feeds f ON f.id=a.feed_id LEFT JOIN users u ON u.id=f.owner_id
+      WHERE d.status='pending' AND a.status='pending' AND COALESCE(u.enabled,1)=1`).get();
+    return row?.due !== null && row?.due !== undefined ? Number(row.due) : null;
+  }
+
   isPending(id: string): boolean {
     return !!this.db.prepare(`SELECT d.id FROM fetch_alert_deliveries d JOIN fetch_alerts a ON a.id=d.alert_id WHERE d.id=? AND d.status='pending' AND a.status='pending'
       AND EXISTS (SELECT 1 FROM feeds f LEFT JOIN users u ON u.id=f.owner_id WHERE f.id=a.feed_id AND COALESCE(u.enabled,1)=1)`).get(id);

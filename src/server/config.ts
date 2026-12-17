@@ -19,6 +19,7 @@ export interface ServerConfig {
   allowedHosts: string[];
   trustedProxies?: string[];
   browserExecutablePath?: string;
+  browserIdleMs?: number;
   distDir: string;
   viteOrigins: string[];
 }
@@ -58,6 +59,13 @@ function parseAllowedHosts(value: string | undefined): string[] {
     .split(',')
     .map((part) => part.trim().toLowerCase())
     .filter(Boolean);
+}
+
+function parseBrowserIdleMs(value: string | undefined): number {
+  if (value === undefined || !value.trim()) return 30_000;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 5_000 || parsed > 600_000) return 30_000;
+  return parsed;
 }
 
 function detectVersion(cwd: string): string {
@@ -103,6 +111,7 @@ export function getConfig(overrides: ConfigInput = {}, cwd = process.cwd()): Ser
     allowedHosts,
     trustedProxies: overrides.trustedProxies ?? (process.env.TRUSTED_PROXIES ?? '').split(',').map(s => s.trim()).filter(Boolean),
     browserExecutablePath: overrides.browserExecutablePath ?? process.env.BROWSER_EXECUTABLE_PATH,
+    browserIdleMs: overrides.browserIdleMs ?? parseBrowserIdleMs(process.env.BROWSER_IDLE_MS),
     distDir,
     viteOrigins,
   };

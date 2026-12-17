@@ -38,7 +38,8 @@ import {
 const VIEWPORT = { width: 1280, height: 800 } as const;
 const MAX_EDITOR_SESSIONS = 2;
 const SESSION_IDLE_MS = 5 * 60 * 1000;
-const BROWSER_IDLE_MS = 60_000;
+const BROWSER_IDLE_MS = 30_000;
+const SCRAPE_BLOCKED_RESOURCES: ReadonlySet<string> = new Set(['image', 'media', 'font']);
 const NAVIGATION_TIMEOUT_MS = 30_000;
 const SELECTOR_TIMEOUT_MS = 15_000;
 const ACTION_SETTLE_MS = 80;
@@ -499,6 +500,11 @@ export class BrowserService {
           args: [
             '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
             '--disable-quic',
+            '--disable-gpu',
+            '--disable-software-rasterizer',
+            '--renderer-process-limit=2',
+            '--js-flags=--max-old-space-size=192',
+            '--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints,ProcessPerSiteUpToMainFrameThreshold',
           ],
           ...(this.executablePath ? { executablePath: this.executablePath } : {}),
         });
@@ -562,7 +568,7 @@ export class BrowserService {
     };
   }
 
-  private async createContext(cookies: Cookie[] | undefined, url: string, network?: FetchNetworkOptions): Promise<BrowserContext> {
+  private async createContext(cookies: Cookie[] | undefined, url: string, network?: FetchNetworkOptions, blockResourceTypes?: ReadonlySet<string>): Promise<BrowserContext> {
     const policy = new NetworkPolicy(policyOptionsFor(this.networkOptions, network?.proxy));
     await policy.assertAllowed(url);
     // Fail early, and clearly, when the proxy itself is not allowed.
@@ -585,7 +591,7 @@ export class BrowserService {
     this.activeContexts.add(context);
     context.once('close', () => { this.activeContexts.delete(context); this.scheduleBrowserIdle(); });
     try {
-      await installNetworkPolicy(context, policyOptionsFor(this.networkOptions, network?.proxy), network?.headers?.length ? { scopeUrl: url, headers: network.headers } : undefined);
+      await installNetworkPolicy(context, policyOptionsFor(this.networkOptions, network?.proxy), network?.headers?.length ? { scopeUrl: url, headers: network.headers } : undefined, blockResourceTypes);
       if (cookies && cookies.length > 0) {
         const filtered = cookiesForUrl(cookies, url);
         if (filtered.length > 0) await context.addCookies(toPlaywrightCookies(filtered));
@@ -990,12 +996,12 @@ export class BrowserService {
   }
 
   async scrape(options: BrowserScrapeOptions): Promise<ExtractedItem[]> {
-    const result = await this.background(options, page => this.collect(page, options), paginated(options.pagination) ? PAGINATED_OPERATION_TIMEOUT_MS : BROWSER_OPERATION_TIMEOUT_MS);
+    const result = await this.background(options, page => this.collect(page, options), paginated(options.pagination) ? PAGINATED_OPERATION_TIMEOUT_MS : BROWSER_OPERATION_TIMEOUT_MS, SCRAPE_BLOCKED_RESOURCES);
     options.onReport?.(result.report, result.firstPage);
     return result.items;
   }
 
-  private async background<T>(options: BrowserOpenOptions, extract: (page: Page) => Promise<T>, timeoutMs = BROWSER_OPERATION_TIMEOUT_MS): Promise<T> {
+  private async background<T>(options: BrowserOpenOptions, extract: (page: Page) => Promise<T>, timeoutMs = BROWSER_OPERATION_TIMEOUT_MS, blockResourceTypes?: ReadonlySet<string>): Promise<T> {
     if (this.scrapeSessions >= this.backgroundConcurrency) throw new BrowserBusyError(msg('error.scrapeBusy'));
     this.scrapeSessions += 1;
     let context: BrowserContext | undefined;
@@ -1003,7 +1009,7 @@ export class BrowserService {
     options.signal?.addEventListener('abort', abort, { once: true });
     try {
       options.signal?.throwIfAborted();
-      context = await this.createContext(options.cookies, options.url, options.network);
+      context = await this.createContext(options.cookies, options.url, options.network, blockResourceTypes);
       options.signal?.throwIfAborted();
       const page = await context.newPage();
       let timeout: NodeJS.Timeout | undefined;

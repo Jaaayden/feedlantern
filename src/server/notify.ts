@@ -202,18 +202,29 @@ export class NotificationWorker {
   start(): void {
     if (!this.paused) return;
     this.paused = false;
-    this.timer = setInterval(() => this.wake(), 5_000);
-    this.timer.unref();
     this.wake();
+  }
+
+  private scheduleWake(): void {
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
+    if (this.paused || this.running) return;
+    const due = this.history.nextAlertDueAt();
+    const delayMs = due === null ? 60_000 : Math.min(60_000, Math.max(100, due - Date.now()));
+    this.timer = setTimeout(() => { this.timer = undefined; this.wake(); }, delayMs);
+    this.timer.unref();
   }
 
   wake(): void {
     if (this.activeId && !this.history.isPending(this.activeId)) this.controller?.abort();
     if (this.paused || this.running) return;
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
     this.running = this.run().catch(() => {
       // Do not expose URLs, keys or raw fetch errors in process logs.
       console.error('Notification queue failed; it will retry automatically');
-    }).finally(() => { this.running = undefined; });
+    }).finally(() => {
+      this.running = undefined;
+      this.scheduleWake();
+    });
   }
 
   private message(job: PendingAlert): NotificationMessage {
@@ -256,7 +267,7 @@ export class NotificationWorker {
 
   async stop(): Promise<void> {
     this.paused = true;
-    if (this.timer) clearInterval(this.timer);
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
     this.controller?.abort();
     await this.running;
   }

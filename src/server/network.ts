@@ -363,14 +363,20 @@ export async function installNetworkPolicy(
   context: BrowserContext,
   options: NetworkPolicyOptions = {},
   extra?: ContextHeaders,
+  blockResourceTypes?: ReadonlySet<string>,
 ): Promise<NetworkPolicy> {
   const policy = new NetworkPolicy(options);
   await context.route('**/*', async route => {
     try {
-      const url = route.request().url();
+      const request = route.request();
+      if (blockResourceTypes?.has(request.resourceType())) {
+        await route.abort('blockedbyclient').catch(() => undefined);
+        return;
+      }
+      const url = request.url();
       await policy.assertAllowed(url);
       if (extra?.headers.length && headerScopeMatches(url, extra.scopeUrl)) {
-        const headers = { ...(await route.request().allHeaders()) };
+        const headers = { ...(await request.allHeaders()) };
         for (const header of extra.headers) headers[header.name.toLowerCase()] = header.value;
         await route.continue({ headers });
       } else await route.continue();
