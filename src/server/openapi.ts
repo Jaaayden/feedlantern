@@ -1,5 +1,5 @@
 import { API_TOKEN_MAX_DAYS, tokenAllowedRoute } from './api-tokens.js';
-import { API_ERROR_CODES, BUNDLE_DEDUPE_MODES, BUNDLE_DEDUPE_PREFER, BUNDLE_DEDUPE_WINDOW, BUNDLE_ITEM_LIMIT, BUNDLE_MAX_FEEDS } from '../shared/types.js';
+import { API_ERROR_CODES, BUNDLE_DEDUPE_MODES, BUNDLE_DEDUPE_PREFER, BUNDLE_DEDUPE_WINDOW, BUNDLE_ITEM_LIMIT, BUNDLE_MAX_FEEDS, ITEM_FILTER_MATCHES } from '../shared/types.js';
 import { NETWORK_LIMITS } from '../shared/network-rules.js';
 import { PUBMED_DEFAULT_LIMIT, PUBMED_LIMITS, PUBMED_QUERY_MAX } from '../shared/pubmed.js';
 import { locales } from '../shared/i18n.js';
@@ -44,6 +44,7 @@ const targetLanguage = str({ enum: ['zh-CN', 'zh-TW', 'en', 'ja', 'ko'], default
 const translationProvider = nullable(str({ enum: ['google', 'deepl', 'openai'], description: 'Translation service; null follows the instance default' }));
 const providerId = str({ enum: ['google', 'deepl', 'openai'] });
 const networkProfileId = nullable(str({ description: 'Network profile ID; null means the default network (direct, no extra headers)' }));
+const filterMatch = str({ enum: [...ITEM_FILTER_MATCHES], default: 'both', description: 'For translated feeds: match original and translated text (both, default, omitted when default), original only, or translated only. Untranslated feeds always match their original text' });
 
 const schemas: Record<string, Schema> = {
   DashboardStats: object({
@@ -136,7 +137,7 @@ const schemas: Record<string, Schema> = {
     pages: array(object({ page: int(), url: str(), count: int(), added: int(), error: str() }, ['page', 'url', 'count', 'added'])),
     stoppedAt: int(), stop: str({ enum: ['single', 'max', 'end', 'repeat', 'known', 'empty', 'failed', 'blocked', 'budget', 'limit'] }), message: str({ description: 'Where and why collection stopped' }),
   }, ['pages', 'stoppedAt', 'stop', 'message']),
-  ItemFilter: object({ include: array(str({ maxLength: 200 }), { maxItems: 30 }), exclude: array(str({ maxLength: 200 }), { maxItems: 30 }), regex: bool }, ['include', 'exclude', 'regex'], { description: 'Item filter: exclusion wins, and a non-empty include list must match; only affects the output' }),
+  ItemFilter: object({ include: array(str({ maxLength: 200 }), { maxItems: 30 }), exclude: array(str({ maxLength: 200 }), { maxItems: 30 }), regex: bool, match: filterMatch }, ['include', 'exclude', 'regex'], { description: 'Item filter: exclusion wins, and a non-empty include list must match; only affects the output' }),
   FeedSettingsInput: object({ translationMode, targetLanguage, translationProvider, channelTitle: str({ minLength: 1, maxLength: 200 }), intervalMinutes: int({ minimum: 5, maximum: 1440 }), itemFilter: nullable(ref('ItemFilter')), outputLimit: int({ minimum: 10, maximum: 500 }), retentionLimit: nullable(int({ minimum: 10, maximum: 1000, description: 'Items kept in the database, at least the output limit; null is automatic (200 for web pages, 100 for RSS)' })), networkProfileId }, [], { description: 'Provide at least one field; itemFilter null removes the filter; networkProfileId null switches back to the default network' }),
   OutputStatus: object({ outputStatus: { type: 'object', additionalProperties: str({ enum: ['published', 'untranslated', 'excluded', 'not-included', 'over-limit'] }), description: 'Item ID → whether it is published, and why not' }, filterTimedOut: bool }, ['outputStatus']),
   NotificationSummary: { type: 'object', description: 'Alert policy (threshold, timeout, retries, cooldown, ruleHealthAlerts) and the state of each channel; never returns secrets', properties: { attentionFailureThreshold: int({ minimum: 1, maximum: 1000, default: 3 }), channels: { type: 'object' } } },
@@ -170,9 +171,9 @@ const schemas: Record<string, Schema> = {
   BundleDedupeInput: object({
     mode: str({ enum: [...BUNDLE_DEDUPE_MODES] }), windowDays: nullable(int({ minimum: BUNDLE_DEDUPE_WINDOW.min, maximum: BUNDLE_DEDUPE_WINDOW.max })), prefer: str({ enum: [...BUNDLE_DEDUPE_PREFER] }),
   }, [], { description: 'Only the fields given change; the others keep their current value (the defaults for a new bundle)' }),
-  BundleFilter: object({ include: array(str({ maxLength: 200 }), { maxItems: 30 }), exclude: array(str({ maxLength: 200 }), { maxItems: 30 }), regex: bool, matchSource: bool }, ['include', 'exclude', 'regex', 'matchSource'],
+  BundleFilter: object({ include: array(str({ maxLength: 200 }), { maxItems: 30 }), exclude: array(str({ maxLength: 200 }), { maxItems: 30 }), regex: bool, match: filterMatch, matchSource: bool }, ['include', 'exclude', 'regex', 'matchSource'],
     { description: 'The same filter as a feed\'s (ItemFilter: exclusion wins, a non-empty include list must match, regular expressions are checked for safety), judged on the merged items after each member\'s own filter; matchSource also tries the keywords on the member feed\'s name' }),
-  BundleFilterInput: object({ include: array(str({ maxLength: 200 }), { maxItems: 30 }), exclude: array(str({ maxLength: 200 }), { maxItems: 30 }), regex: bool, matchSource: bool }, [], { description: 'matchSource defaults to false; an empty filter is stored as null' }),
+  BundleFilterInput: object({ include: array(str({ maxLength: 200 }), { maxItems: 30 }), exclude: array(str({ maxLength: 200 }), { maxItems: 30 }), regex: bool, match: filterMatch, matchSource: bool }, [], { description: 'matchSource defaults to false; match defaults to both; an empty filter is stored as null' }),
   Bundle: object({
     id: str(), name: str(), feedIds: array(str(), { description: 'Member feed IDs in priority order (new members go last)' }),
     itemLimit: int({ minimum: BUNDLE_ITEM_LIMIT.min, maximum: BUNDLE_ITEM_LIMIT.max, description: 'Counted after the filter and duplicates are removed' }),

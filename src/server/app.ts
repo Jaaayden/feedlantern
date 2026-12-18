@@ -1648,7 +1648,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     const feed = store.getFeed(String((request.params as { id: string }).id));
     if (!feed) throw new AppError(404, 'error.feedNotFound');
     const items = store.getItems(feed.id);
-    return { ...feedPayload(feed), items, ...outputStatus(feed, items) };
+    const status = outputStatus(feed, items);
+    return { ...feedPayload(feed), items: items.map(({ sourceContentHtml: _source, translatedContentHtml: _translated, ...rest }) => rest), ...status };
   });
   app.put('/api/feeds/:id', async (request) => {
     feedsGuard(request);

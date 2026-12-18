@@ -425,6 +425,11 @@ const messages = {
   'filter.invalid': 'Invalid item filter.',
   'filter.include': 'Include keywords',
   'filter.exclude': 'Exclude keywords',
+  'filter.match': 'Match text',
+  'filter.matchHint': 'For translated feeds, choose whether keywords match the original text, the translation, or both. Untranslated feeds always match their original text.',
+  'filter.match.both': 'Original and translated',
+  'filter.match.original': 'Original only',
+  'filter.match.translated': 'Translated only',
 
   // Headers and network profiles
   'header.cookie': 'The {name} header can\'t be set here. Use a cookie credential instead.',
@@ -1969,6 +1974,7 @@ const messages = {
   'bundle.filterHint': 'Judges the merged items one by one, after each member\'s own filter. Stored items are never deleted.',
   'bundle.filterSource': 'Also match the member\'s name',
   'bundle.filterSourceHint': 'Use it to keep or drop whole sources: the keywords are also tried on the name of the feed an item comes from.',
+  'bundle.filterMatchHint': 'Applies to translated members; untranslated members always match their original text.',
   'bundle.tag.dedupe.off': 'No dedup',
   'bundle.tag.dedupe.link': 'Dedup: same link',
   'bundle.tag.dedupe.url': 'Dedup: ignore tracking',

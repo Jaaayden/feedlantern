@@ -3,10 +3,13 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { XMLParser } from 'fast-xml-parser';
 import { createApp, Store, type BrowserServiceLike } from '../src/server/app.js';
 import { backupTables } from '../src/server/backups.js';
 import { classifyItems, parseItemFilter, storedItemLimit, unsafeRegexReason } from '../src/server/feed-output.js';
+import { digest } from '../src/server/rss-source.js';
+import { TranslationWorker } from '../src/server/rss-translation.js';
 import { publishedItems, renderAtom, renderJsonFeed, renderRss, rssEtag } from '../src/server/rss.js';
 import { feedFormatUrl, type Feed, type FeedInput, type FeedItem } from '../src/shared/types.js';
 
@@ -19,12 +22,18 @@ const item = (id: string, title: string, description?: string): FeedItem => ({ i
 
 test('过滤规则：去空白去重，空规则视为无过滤，限制条数和长度', () => {
   assert.deepEqual(parseItemFilter({ include: [' Release ', 'release ', ''], exclude: [], regex: false }), { include: ['Release', 'release'], exclude: [], regex: false });
+  assert.deepEqual(parseItemFilter({ include: ['Release'], exclude: [], regex: false, match: 'both' }), { include: ['Release'], exclude: [], regex: false }, 'default match is omitted for compatibility');
+  assert.deepEqual(parseItemFilter({ include: ['Release'], exclude: [], regex: false, match: 'original' }), { include: ['Release'], exclude: [], regex: false, match: 'original' });
+  assert.deepEqual(parseItemFilter({ include: ['发布'], exclude: [], regex: false, match: 'translated' }), { include: ['发布'], exclude: [], regex: false, match: 'translated' });
   assert.deepEqual(parseItemFilter({ include: ['  '], exclude: [] }), null);
   assert.equal(parseItemFilter(null), null);
   assert.throws(() => parseItemFilter({ include: Array.from({ length: 31 }, (_, i) => `k${i}`) }), /最多 30 条/);
   assert.throws(() => parseItemFilter({ exclude: ['x'.repeat(201)] }), /200 个字符/);
   assert.throws(() => parseItemFilter({ include: 'release' }), /格式无效/);
   assert.throws(() => parseItemFilter({ include: ['a'], regex: 'yes' }), /格式无效/);
+  for (const badMatch of ['all', 123, null]) {
+    assert.throws(() => parseItemFilter({ include: ['a'], match: badMatch }), /格式无效/);
+  }
   // Plain keywords are never compiled, so regex syntax in them is just text.
   assert.deepEqual(parseItemFilter({ include: ['(a+)+', '[广告'] })?.include, ['(a+)+', '[广告']);
 });
@@ -68,6 +77,38 @@ test('RSS 来源按纯文本匹配摘要，翻译订阅只对已完成翻译的�
     { ...item('e', '等待'), contentHtml: '<p>广告</p>', translationStatus: 'pending' },
   ];
   assert.deepEqual(classifyItems(translated, items).statuses, ['published', 'excluded', 'untranslated']);
+
+  // Translated and bilingual feeds respect match ('both' | 'original' | 'translated'), while untranslated always matches original.
+  const translatedItem: FeedItem = {
+    ...item('tr1', '译文标题', undefined),
+    translatedTitle: '译文标题',
+    sourceTitle: 'Original Cryo-EM Title',
+    contentHtml: '<p>译文摘要</p>',
+    sourceContentHtml: '<p>Original nanobody abstract</p>',
+    translationStatus: 'success',
+  };
+  const bilingualItem: FeedItem = {
+    ...item('bi1', '译文标题 / Original Cryo-EM Title', undefined),
+    translatedTitle: '译文标题',
+    sourceTitle: 'Original Cryo-EM Title',
+    contentHtml: '<p>译文摘要</p><p>Original nanobody abstract</p>',
+    translatedContentHtml: '<p>译文摘要</p>',
+    sourceContentHtml: '<p>Original nanobody abstract</p>',
+    translationStatus: 'success',
+  };
+  for (const [mode, entry] of [['translated', translatedItem], ['bilingual', bilingualItem]] as const) {
+    const baseFeed: Feed = { ...rssFeed, translationMode: mode };
+    assert.deepEqual(classifyItems({ ...baseFeed, itemFilter: { include: ['Cryo-EM'], exclude: [], regex: false } }, [entry]).statuses, ['published'], `${mode} default(both) matches original`);
+    assert.deepEqual(classifyItems({ ...baseFeed, itemFilter: { include: ['译文标题'], exclude: [], regex: false } }, [entry]).statuses, ['published'], `${mode} default(both) matches translated`);
+    assert.deepEqual(classifyItems({ ...baseFeed, itemFilter: { include: ['nanobody'], exclude: [], regex: false, match: 'original' } }, [entry]).statuses, ['published']);
+    assert.deepEqual(classifyItems({ ...baseFeed, itemFilter: { include: ['译文'], exclude: [], regex: false, match: 'original' } }, [entry]).statuses, ['not-included'], `${mode} original does not match translation`);
+    assert.deepEqual(classifyItems({ ...baseFeed, itemFilter: { include: ['译文摘要'], exclude: [], regex: false, match: 'translated' } }, [entry]).statuses, ['published']);
+    assert.deepEqual(classifyItems({ ...baseFeed, itemFilter: { include: ['Cryo-EM'], exclude: [], regex: false, match: 'translated' } }, [entry]).statuses, ['not-included'], `${mode} translated does not match original`);
+    assert.deepEqual(classifyItems({ ...baseFeed, itemFilter: { include: ['^Original Cryo-EM Title$'], exclude: [], regex: true, match: 'original' } }, [entry]).statuses, ['published'], 'anchors apply to original title');
+    assert.deepEqual(classifyItems({ ...baseFeed, itemFilter: { include: ['^译文标题$'], exclude: [], regex: true, match: 'translated' } }, [entry]).statuses, ['published'], 'anchors apply to translated title');
+  }
+  const untranslatedOnly: Feed = { ...rssFeed, translationMode: 'original' };
+  assert.deepEqual(classifyItems({ ...untranslatedOnly, itemFilter: { include: ['Original'], exclude: [], regex: false, match: 'translated' } }, [item('u1', 'Original', '<p>Body</p>')]).statuses, ['published'], 'untranslated feed always matches original text');
 });
 
 test('正则运行超时会被中断：本次不应用过滤并缓存结果，不会卡住服务', () => {
@@ -259,6 +300,97 @@ test('API：三种格式共用密钥与条目，设置面板接口校验过滤�
     const fresh = new URL(rotated.json().feedUrl).pathname;
     for (const ext of ['.xml', '.atom', '.json']) assert.equal((await fetchFormat(fresh.replace(/\.xml$/, ext))).statusCode, 200);
     assert.equal((await fetchFormat(fresh.replace(/\.xml$/, '.rss'))).statusCode, 404);
+  } finally {
+    await app.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('翻译订阅的匹配文本选项（原文/译文/两者）：端到端过滤、不泄露内部字段、ETag 与配置导出恢复', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'fl-output-match-'));
+  const fakeBrowser = { async close() {}, async dispose() {}, async scrape() { return []; } } as unknown as BrowserServiceLike;
+  const app = await createApp({ dataDir, publicOrigin: 'http://127.0.0.1:4321', browserService: fakeBrowser, startScheduler: false });
+  const dict: Record<string, string> = {
+    'Cryo-EM study': '冷冻电镜研究',
+    'Nanobody design': '纳米抗体设计',
+    'Perovskite solar cell': '钙钛矿太阳能电池',
+    'Battery electrolyte': '电池电解液',
+  };
+  try {
+    const host = '127.0.0.1:4321';
+    const setupToken = readFileSync(join(dataDir, 'setup-token'), 'utf8').trim();
+    const setup = await app.inject({ method: 'POST', url: '/api/auth/setup', headers: { host, 'x-feedlantern': '1' }, payload: { setupToken, username: 'admin', password: 'password123' } });
+    const headers = { host, cookie: `${setup.cookies[0].name}=${setup.cookies[0].value}`, 'x-feedlantern': '1', 'x-csrf-token': setup.json().csrfToken as string };
+    const created = await app.inject({
+      method: 'POST', url: '/api/feeds', headers,
+      payload: { sourceType: 'rss', translationMode: 'translated', name: 'bioRxiv', url: 'https://example.test/rss.xml', rules: { item: '', title: '', link: '' }, credentialId: null, intervalMinutes: 60, waitMs: 0 },
+    });
+    const id = created.json().feed.id as string;
+    const rssPath = new URL(created.json().feedUrl).pathname;
+
+    const direct = new Store(dataDir);
+    const worker = new TranslationWorker(direct.translations, async text => dict[text] ?? `译:${text}`, 0);
+    try {
+      direct.translations.upsert(direct.getFeed(id)!, [
+        { key: digest('cryo'), title: 'Cryo-EM study', link: 'https://example.test/cryo', html: '<p>Nanobody design</p>' },
+        { key: digest('solar'), title: 'Perovskite solar cell', link: 'https://example.test/solar', html: '<p>Battery electrolyte</p>' },
+      ]);
+      worker.start();
+      const deadline = Date.now() + 4000;
+      while (direct.translations.stats(id).success < 2) {
+        if (Date.now() > deadline) throw Error('translation timed out');
+        await delay(10);
+      }
+    } finally {
+      await worker.stop();
+      direct.close();
+    }
+
+    const preview = async (itemFilter: Record<string, unknown>) =>
+      (await app.inject({ method: 'POST', url: `/api/feeds/${id}/output-preview`, headers, payload: { itemFilter } })).json();
+    const cryoId = (await app.inject({ url: `/api/feeds/${id}`, headers })).json().items.find((entry: { sourceTitle?: string }) => entry.sourceTitle === 'Cryo-EM study').id as string;
+    const solarId = (await app.inject({ url: `/api/feeds/${id}`, headers })).json().items.find((entry: { sourceTitle?: string }) => entry.sourceTitle === 'Perovskite solar cell').id as string;
+
+    // 1. Translated mode: default ('both') and 'original' match English regex; 'translated' does not match English regex, only Chinese.
+    assert.deepEqual((await preview({ include: ['\\bCryo-EM\\b'], exclude: [], regex: true })).outputStatus, { [cryoId]: 'published', [solarId]: 'not-included' });
+    assert.deepEqual((await preview({ include: ['Nanobody'], exclude: [], regex: false, match: 'original' })).outputStatus, { [cryoId]: 'published', [solarId]: 'not-included' });
+    assert.deepEqual((await preview({ include: ['冷冻电镜'], exclude: [], regex: false, match: 'original' })).outputStatus, { [cryoId]: 'not-included', [solarId]: 'not-included' });
+    assert.deepEqual((await preview({ include: ['\\bCryo-EM\\b'], exclude: [], regex: true, match: 'translated' })).outputStatus, { [cryoId]: 'not-included', [solarId]: 'not-included' });
+    assert.deepEqual((await preview({ include: ['冷冻电镜'], exclude: [], regex: false, match: 'translated' })).outputStatus, { [cryoId]: 'published', [solarId]: 'not-included' });
+
+    // 2. Bilingual mode: 'original' must NOT match Chinese translation; 'translated' must NOT match English original.
+    assert.equal((await app.inject({ method: 'PATCH', url: `/api/feeds/${id}`, headers, payload: { translationMode: 'bilingual' } })).statusCode, 200);
+    assert.deepEqual((await preview({ include: ['冷冻电镜'], exclude: [], regex: false, match: 'original' })).outputStatus, { [cryoId]: 'not-included', [solarId]: 'not-included' });
+    assert.deepEqual((await preview({ include: ['Cryo-EM'], exclude: [], regex: false, match: 'translated' })).outputStatus, { [cryoId]: 'not-included', [solarId]: 'not-included' });
+    assert.deepEqual((await preview({ include: ['纳米抗体'], exclude: [], regex: false, match: 'translated' })).outputStatus, { [cryoId]: 'published', [solarId]: 'not-included' });
+
+    // 3. Save match: 'original', inspect detail payload (no internal HTML fields leaked), ETag and RSS output, and config export.
+    const saved = await app.inject({ method: 'PATCH', url: `/api/feeds/${id}`, headers, payload: { translationMode: 'translated', itemFilter: { include: ['Cryo-EM'], exclude: [], regex: false, match: 'original' } } });
+    assert.equal(saved.statusCode, 200);
+    assert.deepEqual(saved.json().feed.itemFilter, { include: ['Cryo-EM'], exclude: [], regex: false, match: 'original' });
+
+    const detail = (await app.inject({ url: `/api/feeds/${id}`, headers })).json();
+    for (const entry of detail.items as Array<Record<string, unknown>>) {
+      assert.equal('sourceContentHtml' in entry, false);
+      assert.equal('translatedContentHtml' in entry, false);
+    }
+
+    const rssOrig = await app.inject({ url: rssPath });
+    assert.match(rssOrig.body, /冷冻电镜研究/);
+    assert.doesNotMatch(rssOrig.body, /钙钛矿/);
+
+    // Switching match with the same English keyword changes published items and ETag.
+    const savedEngTrans = await app.inject({ method: 'PATCH', url: `/api/feeds/${id}`, headers, payload: { itemFilter: { include: ['Cryo-EM'], exclude: [], regex: false, match: 'translated' } } });
+    assert.equal(savedEngTrans.statusCode, 200);
+    const rssEngTrans = await app.inject({ url: rssPath });
+    assert.notEqual(rssEngTrans.headers.etag, rssOrig.headers.etag);
+    assert.doesNotMatch(rssEngTrans.body, /冷冻电镜研究/);
+
+    const savedTrans = await app.inject({ method: 'PATCH', url: `/api/feeds/${id}`, headers, payload: { itemFilter: { include: ['冷冻电镜'], exclude: [], regex: false, match: 'translated' } } });
+    assert.equal(savedTrans.statusCode, 200);
+
+    const exported = (await app.inject({ url: '/api/backups/config', headers })).json();
+    assert.deepEqual(exported.feeds[0].itemFilter, { include: ['冷冻电镜'], exclude: [], regex: false, match: 'translated' });
   } finally {
     await app.close();
     rmSync(dataDir, { recursive: true, force: true });

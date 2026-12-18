@@ -41,7 +41,7 @@ interface Merge {
 
 /** The fields a bundle filter looks at: the member feed's own (title, summary), plus the member's name if asked. */
 function filterFields({ feed, item }: Candidate, filter: BundleFilter): string[] {
-  const fields: string[] = itemFields(feed, item);
+  const fields: string[] = itemFields(feed, item, filter.match);
   return filter.matchSource ? [...fields, feed.name] : fields;
 }
 

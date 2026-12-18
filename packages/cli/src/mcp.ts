@@ -60,11 +60,12 @@ const pubmedConditions = {
     hasAbstract: z.boolean().optional(), types: z.array(z.enum(['Review', 'Systematic Review', 'Meta-Analysis', 'Clinical Trial', 'Randomized Controlled Trial', 'Case Reports'])).optional(),
   }).optional().describe(d('pubmedFilters')),
 };
-const itemFilter = z.object({ include: z.array(z.string()), exclude: z.array(z.string()), regex: z.boolean() }).nullable().optional().describe(d('itemFilter'));
+const filterMatch = z.enum(['both', 'original', 'translated']).optional();
+const itemFilter = z.object({ include: z.array(z.string()), exclude: z.array(z.string()), regex: z.boolean(), match: filterMatch }).nullable().optional().describe(d('itemFilter'));
 const bundleDedupe = z.object({
   mode: z.enum(['off', 'link', 'url', 'title']).optional(), windowDays: z.number().int().min(1).max(365).nullable().optional(), prefer: z.enum(['earliest', 'order']).optional(),
 }).optional().describe(d('bundleDedupe'));
-const bundleFilter = z.object({ include: z.array(z.string()).optional(), exclude: z.array(z.string()).optional(), regex: z.boolean().optional(), matchSource: z.boolean().optional() }).nullable().optional().describe(d('bundleFilter'));
+const bundleFilter = z.object({ include: z.array(z.string()).optional(), exclude: z.array(z.string()).optional(), regex: z.boolean().optional(), match: filterMatch, matchSource: z.boolean().optional() }).nullable().optional().describe(d('bundleFilter'));
 
 const read: ToolAnnotations = { readOnlyHint: true, openWorldHint: false };
 const fetches: ToolAnnotations = { readOnlyHint: true, openWorldHint: true };

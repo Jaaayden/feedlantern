@@ -183,6 +183,7 @@ export class RssTranslations {
         contentHtml: safeHtml(done ? (bilingual ? body.bilingualHtml : body.translatedHtml) ?? body.html : `<p>${escapeXml(translate(targetLocale(feed.targetLanguage), row?.status === 'failed' ? 'translate.noteFailed' : 'translate.notePending'))}</p>${body.html}`, item.link),
         description: undefined,
         ...(done && body.title ? { translatedTitle: body.title, sourceTitle: item.title } : {}),
+        ...(done ? { sourceContentHtml: body.html, ...(bilingual && body.translatedHtml ? { translatedContentHtml: body.translatedHtml } : {}) } : {}),
         translationStatus: done ? 'success' : row?.status === 'failed' ? 'failed' : 'pending',
         translationError: row?.error ? String(row.error) : undefined };
     });

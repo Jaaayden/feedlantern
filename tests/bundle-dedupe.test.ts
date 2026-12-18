@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { XMLParser } from 'fast-xml-parser';
 import { createApp, Store, type BrowserServiceLike } from '../src/server/app.js';
 import { openBackup, sealBackup, snapshotSchema } from '../src/server/backups.js';
@@ -11,6 +12,8 @@ import { dedupeTitleKey, dedupeUrlKey } from '../src/server/bundle-dedupe.js';
 import { mergeBundleItems, previewBundle, type BundleMember } from '../src/server/bundles.js';
 import { normalizeLink } from '../src/server/links.js';
 import { publishedItems } from '../src/server/rss.js';
+import { digest } from '../src/server/rss-source.js';
+import { TranslationWorker } from '../src/server/rss-translation.js';
 import { BUNDLE_DEDUPE_DEFAULT, type BundleDedupe, type BundleFilter, type Feed, type FeedInput, type FeedItem } from '../src/shared/types.js';
 
 const base: Feed = {
@@ -270,7 +273,7 @@ test('聚合 API：创建与合并更新、预览接口、输出使用去重和�
       const body = response.json();
       assert.equal(body.code, 'validation'); assert.match(body.messageKey, /^error\.bundleDedupe/);
     }
-    for (const itemFilter of [{ include: ['('], regex: true }, { exclude: ['(a+)+$'], regex: true }, { include: 'x' }, { include: Array.from({ length: 31 }, (_, n) => `k${n}`) }, { matchSource: 'yes', include: ['a'] }, []]) {
+    for (const itemFilter of [{ include: ['('], regex: true }, { exclude: ['(a+)+$'], regex: true }, { include: 'x' }, { include: Array.from({ length: 31 }, (_, n) => `k${n}`) }, { matchSource: 'yes', include: ['a'] }, { match: 'all', include: ['a'] }, []]) {
       assert.equal((await bad({ name: 'x', feedIds: [], itemFilter })).statusCode, 400, JSON.stringify(itemFilter));
     }
     assert.equal((await bad({ feedIds: [foreign.feed.id] }, '/api/bundles/preview')).statusCode, 400, 'only the account’s own feeds');
@@ -374,4 +377,77 @@ test('从 v23 数据库升级：已有聚合保持原有行为，之后可以保
       assert.deepEqual(store.bundles.update(before.id, { itemFilter: null })?.itemFilter, null);
     } finally { store.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('聚合过滤的匹配文本选项（原文/译文/两者）：混合翻译与未翻译成员、预览与持久化', async () => {
+  const translatedFeed: Feed = { ...feed('feed_tr', 'Translated'), sourceType: 'rss', translationMode: 'translated' };
+  const untranslatedFeed: Feed = { ...feed('feed_un', 'Untranslated'), sourceType: 'rss', translationMode: 'original' };
+  const mixedMembers: BundleMember[] = [
+    {
+      feed: translatedFeed,
+      items: [
+        item('tr1', 'https://x.test/tr1', day(1), {
+          title: '冷冻电镜结构解析',
+          translatedTitle: '冷冻电镜结构解析',
+          sourceTitle: 'Cryo-EM structural analysis',
+          contentHtml: '<p>译文摘要</p>',
+          sourceContentHtml: '<p>Membrane protein abstract</p>',
+          translationStatus: 'success',
+        }),
+      ],
+    },
+    {
+      feed: untranslatedFeed,
+      items: [item('un1', 'https://x.test/un1', day(2), { title: 'Cryo-EM plain release', description: '<p>Raw summary</p>' })],
+    },
+  ];
+  assert.deepEqual(ids(mergeBundleItems(mixedMembers, { itemLimit: 100, itemFilter: filter({ include: ['Cryo-EM'] }) })), ['un1', 'tr1'], 'default match(both) hits translated source and untranslated');
+  assert.deepEqual(ids(mergeBundleItems(mixedMembers, { itemLimit: 100, itemFilter: filter({ include: ['冷冻电镜'], match: 'original' }) })), [], 'original skips translated text');
+  assert.deepEqual(ids(mergeBundleItems(mixedMembers, { itemLimit: 100, itemFilter: filter({ include: ['Membrane protein'], match: 'original' }) })), ['tr1']);
+  assert.deepEqual(ids(mergeBundleItems(mixedMembers, { itemLimit: 100, itemFilter: filter({ include: ['Cryo-EM'], match: 'translated' }) })), ['un1'], 'translated skips translated member original text, but still matches untranslated member');
+  assert.deepEqual(ids(mergeBundleItems(mixedMembers, { itemLimit: 100, itemFilter: filter({ include: ['冷冻电镜'], match: 'translated' }) })), ['tr1']);
+
+  // End-to-end Bundle API with Store + TranslationWorker
+  const dir = mkdtempSync(join(tmpdir(), 'fl-bundle-match-')), store = new Store(dir);
+  store.createAdmin('admin', 'admin-password');
+  const trFeed = store.createFeed({ name: 'TrFeed', url: 'https://a.test/rss.xml', sourceType: 'rss', translationMode: 'translated', rules: { item: '', title: '', link: '' }, credentialId: null, intervalMinutes: 60, waitMs: 0 }, 'admin').feed;
+  const plainFeed = store.createFeed(input('PlainFeed', 'https://b.test/list'), 'admin').feed;
+  const worker = new TranslationWorker(store.translations, async text => text === 'Cryo-EM' ? '冷冻电镜' : '摘要译文', 0);
+  const app = await createApp({ store, dataDir: dir, startScheduler: false, browserService });
+  const session = store.createSession('admin', 60_000);
+  const headers = { host: '127.0.0.1:4321', cookie: `feedlantern_session=${session.id}`, 'x-feedlantern': '1', 'x-csrf-token': session.csrfToken };
+  try {
+    store.translations.upsert(trFeed, [{ key: digest('c1'), title: 'Cryo-EM', link: 'https://a.test/1', html: '<p>Original body</p>', publishedAt: day(1) }]);
+    store.upsertItems(plainFeed, [{ title: 'Cryo-EM plain', link: 'https://b.test/1', publishedAt: day(2) }]);
+    worker.start();
+    const deadline = Date.now() + 4000;
+    while (store.translations.stats(trFeed.id).success < 1) {
+      if (Date.now() > deadline) throw Error('translation timed out');
+      await delay(10);
+    }
+    const created = (await app.inject({
+      method: 'POST', url: '/api/bundles', headers,
+      payload: { name: 'MatchBundle', feedIds: [trFeed.id, plainFeed.id], itemFilter: { include: ['Cryo-EM'], exclude: [], regex: false, match: 'original' } },
+    })).json();
+    assert.deepEqual(created.bundle.itemFilter, { include: ['Cryo-EM'], exclude: [], regex: false, match: 'original', matchSource: false });
+    const pvOrig = (await app.inject({ url: `/api/bundles/${created.bundle.id}/preview`, headers })).json();
+    assert.equal(pvOrig.output, 2);
+
+    const updated = (await app.inject({
+      method: 'PUT', url: `/api/bundles/${created.bundle.id}`, headers,
+      payload: { itemFilter: { include: ['Cryo-EM'], exclude: [], regex: false, match: 'translated' } },
+    })).json();
+    assert.deepEqual(updated.bundle.itemFilter, { include: ['Cryo-EM'], exclude: [], regex: false, match: 'translated', matchSource: false });
+    const pvTrans = (await app.inject({ url: `/api/bundles/${created.bundle.id}/preview`, headers })).json();
+    assert.equal(pvTrans.output, 1);
+    assert.equal(pvTrans.filtered, 1);
+
+    const bad = await app.inject({ method: 'POST', url: '/api/bundles', headers, payload: { name: 'Bad', feedIds: [trFeed.id], itemFilter: { include: ['a'], match: 'invalid' } } });
+    assert.equal(bad.statusCode, 400);
+  } finally {
+    await worker.stop();
+    await app.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

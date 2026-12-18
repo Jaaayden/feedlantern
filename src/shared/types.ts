@@ -85,13 +85,21 @@ export interface FeedInput {
   waitForSelector?: string;
 }
 /**
- * Output-only item filter. Patterns match the item's published title and
- * summary (case-insensitive); stored items are never deleted. An item is
- * dropped when any `exclude` pattern matches, or when `include` is non-empty
- * and none of its patterns match. `regex` treats every pattern as a regular
- * expression instead of a plain keyword.
+ * Which text of a translated feed an item filter matches; untranslated feeds
+ * only have original text.
  */
-export interface ItemFilter { include: string[]; exclude: string[]; regex: boolean }
+export type ItemFilterMatch = 'both' | 'original' | 'translated';
+export const ITEM_FILTER_MATCHES: readonly ItemFilterMatch[] = ['both', 'original', 'translated'];
+export const ITEM_FILTER_MATCH_DEFAULT: ItemFilterMatch = 'both';
+/**
+ * Output-only item filter. Patterns match the item's title and summary
+ * (case-insensitive); stored items are never deleted. An item is dropped when
+ * any `exclude` pattern matches, or when `include` is non-empty and none of
+ * its patterns match. `regex` treats every pattern as a regular expression
+ * instead of a plain keyword. `match` controls whether translated feeds match
+ * `both` (default), `original`, or `translated` text.
+ */
+export interface ItemFilter { include: string[]; exclude: string[]; regex: boolean; match?: ItemFilterMatch }
 export const ITEM_FILTER_LIMITS = { patterns: 30, patternLength: 200 } as const;
 /** Items published per feed output (RSS, Atom and JSON Feed share it). */
 export const OUTPUT_LIMIT = { min: 10, max: 500, default: 100 } as const;
@@ -164,7 +172,13 @@ export interface ExtractedItem {
   publishedAt?: string;
   publishedAtSource?: 'absolute' | 'relative';
 }
-export interface FeedItem extends ExtractedItem { id: string; firstSeenAt: string }
+export interface FeedItem extends ExtractedItem {
+  id: string;
+  firstSeenAt: string;
+  /** Internal to server-side filtering on translated items; omitted from API responses. */
+  sourceContentHtml?: string;
+  translatedContentHtml?: string;
+}
 export type FetchSource = 'scheduled' | 'manual' | 'create' | 'edit' | 'resume' | 'import';
 export type FetchStatus = 'running' | 'success' | 'failure' | 'interrupted';
 export type AlertStatus = 'pending' | 'sent' | 'failed' | 'canceled' | 'disabled';

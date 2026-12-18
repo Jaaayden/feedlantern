@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ArrowDown, ArrowUp, Copy, ExternalLink, GitMerge, KeyRound, Layers, MoreHorizontal, Pencil, Plus, Search, Trash2 } from 'lucide-react';
-import { BUNDLE_DEDUPE_DEFAULT, BUNDLE_DEDUPE_MODES, BUNDLE_DEDUPE_WINDOW, BUNDLE_ITEM_LIMIT, ITEM_FILTER_LIMITS, translationEnabled, type BundleDedupe, type BundleFilter, type BundleItemRef, type BundlePayload, type BundlePreview, type Feed } from '../shared/types';
+import { BUNDLE_DEDUPE_DEFAULT, BUNDLE_DEDUPE_MODES, BUNDLE_DEDUPE_WINDOW, BUNDLE_ITEM_LIMIT, ITEM_FILTER_LIMITS, ITEM_FILTER_MATCH_DEFAULT, ITEM_FILTER_MATCHES, translationEnabled, type BundleDedupe, type BundleFilter, type BundleItemRef, type BundlePayload, type BundlePreview, type Feed, type ItemFilterMatch } from '../shared/types';
 import { api } from './api';
 import { copyText } from './format';
 import { draftFilter } from './filter-draft';
@@ -113,6 +113,7 @@ export function BundleEditor({ initial, preset = [], feeds, close, saved }: {
   const [include, setInclude] = useState(initial?.bundle.itemFilter?.include.join('\n') ?? '');
   const [exclude, setExclude] = useState(initial?.bundle.itemFilter?.exclude.join('\n') ?? '');
   const [regex, setRegex] = useState(initial?.bundle.itemFilter?.regex ?? false);
+  const [match, setMatch] = useState<ItemFilterMatch>(initial?.bundle.itemFilter?.match ?? ITEM_FILTER_MATCH_DEFAULT);
   const [matchSource, setMatchSource] = useState(initial?.bundle.itemFilter?.matchSource ?? false);
   const [query, setQuery] = useState('');
   const [busy, setBusy] = useState(false);
@@ -131,10 +132,11 @@ export function BundleEditor({ initial, preset = [], feeds, close, saved }: {
   const windowNumber = Number(windowDays);
   const windowValid = mode !== 'title' || !windowDays.trim() || Number.isInteger(windowNumber) && windowNumber >= BUNDLE_DEDUPE_WINDOW.min && windowNumber <= BUNDLE_DEDUPE_WINDOW.max;
   const dedupe: BundleDedupe = { mode, windowDays: mode === 'title' && windowDays.trim() && windowValid ? windowNumber : null, prefer };
-  const filter = draftFilter(include, exclude, regex);
+  const filter = draftFilter(include, exclude, regex, match);
   const itemFilter: BundleFilter | null = filter ? { ...filter, matchSource } : null;
   const settingsKey = JSON.stringify({ liveMembers, itemLimit, dedupe, itemFilter });
   const byId = useMemo(() => new Map(feeds.map(feed => [feed.id, feed])), [feeds]);
+  const hasTranslatedMember = useMemo(() => liveMembers.some(id => { const feed = byId.get(id); return feed ? translationEnabled(feed) : false; }), [liveMembers, byId]);
 
   // Ask the server what these settings would publish; it runs the same code as the bundle address.
   useEffect(() => {
@@ -207,6 +209,7 @@ export function BundleEditor({ initial, preset = [], feeds, close, saved }: {
       </div>
       <label className="checkbox-field"><input type="checkbox" checked={regex} onChange={e => setRegex(e.target.checked)} /><span>{t('feedSettings.regex', { max: ITEM_FILTER_LIMITS.patternLength })}</span></label>
       <label className="checkbox-field"><input type="checkbox" checked={matchSource} onChange={e => setMatchSource(e.target.checked)} /><span>{t('bundle.filterSource')}<small>{t('bundle.filterSourceHint')}</small></span></label>
+      {(hasTranslatedMember || match !== ITEM_FILTER_MATCH_DEFAULT) && <label className="field"><span>{t('filter.match')}</span><select aria-label={t('filter.match')} value={match} onChange={e => setMatch(e.target.value as ItemFilterMatch)}>{ITEM_FILTER_MATCHES.map(option => <option key={option} value={option}>{t(`filter.match.${option}`)}</option>)}</select><small>{t('bundle.filterMatchHint')}</small></label>}
     </fieldset>
     {limitValid && windowValid && <div className="bundle-preview-box"><BundlePreviewView preview={preview} error={previewError} /></div>}
     {error && <div className="error-note" role="alert">{error}</div>}

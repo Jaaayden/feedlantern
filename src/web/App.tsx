@@ -1,8 +1,8 @@
 import type { UserSummary } from '../shared/types';
 import { NotificationsPanel } from './NotificationsPanel';
 import { UsersPanel } from './UsersPanel';
-import { feedFormatUrl, isFeedSource, ITEM_FILTER_LIMITS, OUTPUT_LIMIT, RETENTION_LIMIT, translationEnabled } from '../shared/types';
-import type { FeedFormat, ItemFilter, ItemOutputStatus } from '../shared/types';
+import { feedFormatUrl, isFeedSource, ITEM_FILTER_LIMITS, ITEM_FILTER_MATCH_DEFAULT, ITEM_FILTER_MATCHES, OUTPUT_LIMIT, RETENTION_LIMIT, translationEnabled } from '../shared/types';
+import type { FeedFormat, ItemFilter, ItemFilterMatch, ItemOutputStatus } from '../shared/types';
 import { TranslationLog } from './TranslationProgress';
 import { ItemPreview } from './ItemList';
 import { LanguageOptions, ProviderOptions, useTranslationProviders } from './TranslationFields';
@@ -519,9 +519,10 @@ function FeedSettingsTab({ feed, items, busy, setBusy, setError, dirty, reload, 
   const [include, setInclude] = useState(feed.itemFilter?.include.join('\n') ?? '');
   const [exclude, setExclude] = useState(feed.itemFilter?.exclude.join('\n') ?? '');
   const [regex, setRegex] = useState(feed.itemFilter?.regex ?? false);
+  const [match, setMatch] = useState<ItemFilterMatch>(feed.itemFilter?.match ?? ITEM_FILTER_MATCH_DEFAULT);
   const [preview, setPreview] = useState<OutputPreview | null>(null);
   const [previewError, setPreviewError] = useState('');
-  const filter = draftFilter(include, exclude, regex);
+  const filter = draftFilter(include, exclude, regex, match);
   const filterKey = JSON.stringify(filter);
   const filterDirty = filterKey !== JSON.stringify(feed.itemFilter ?? null);
   const limitNumber = Number(limit);
@@ -549,7 +550,7 @@ function FeedSettingsTab({ feed, items, busy, setBusy, setError, dirty, reload, 
   function resetOutput(next: Feed) {
     setLimit(String(next.outputLimit ?? OUTPUT_LIMIT.default));
     setRetention(next.retentionLimit ? String(next.retentionLimit) : '');
-    setInclude(next.itemFilter?.include.join('\n') ?? ''); setExclude(next.itemFilter?.exclude.join('\n') ?? ''); setRegex(next.itemFilter?.regex ?? false);
+    setInclude(next.itemFilter?.include.join('\n') ?? ''); setExclude(next.itemFilter?.exclude.join('\n') ?? ''); setRegex(next.itemFilter?.regex ?? false); setMatch(next.itemFilter?.match ?? ITEM_FILTER_MATCH_DEFAULT);
   }
   async function save(event: FormEvent) {
     event.preventDefault();
@@ -614,6 +615,7 @@ function FeedSettingsTab({ feed, items, busy, setBusy, setError, dirty, reload, 
           <Field label={t('filter.exclude')} hint={t('feedSettings.excludeHint')}><textarea rows={3} spellCheck={false} value={exclude} onChange={e => setExclude(e.target.value)} placeholder={t('feedSettings.excludePlaceholder')} /></Field>
         </div>
         <label className="checkbox-field"><input type="checkbox" checked={regex} onChange={e => setRegex(e.target.checked)} /><span>{t('feedSettings.regex', { max: ITEM_FILTER_LIMITS.patternLength })}</span></label>
+        {(mode !== 'original' || match !== ITEM_FILTER_MATCH_DEFAULT) && <Field label={t('filter.match')} hint={t('filter.matchHint')}><select aria-label={t('filter.match')} value={match} onChange={e => setMatch(e.target.value as ItemFilterMatch)}>{ITEM_FILTER_MATCHES.map(option => <option key={option} value={option}>{t(`filter.match.${option}`)}</option>)}</select></Field>}
         {previewError ? <p className="output-summary is-error" role="alert">{previewError}</p> : preview && <OutputSummary preview={preview} stored={items.length} />}
       </fieldset>
       <button className="button primary" disabled={!!busy || !isDirty}>{busy === 'saveSettings' ? <Busy label={t('common.saving')} /> : t('feedSettings.save')}</button>

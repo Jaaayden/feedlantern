@@ -423,6 +423,11 @@ const messages: LocaleMessages = {
   'filter.invalid': '条目过滤规则格式无效',
   'filter.include': '包含关键词',
   'filter.exclude': '排除关键词',
+  'filter.match': '匹配文本',
+  'filter.matchHint': '翻译订阅可选择在原文、译文或两者中匹配关键词；未翻译订阅始终按原文匹配。',
+  'filter.match.both': '原文和译文',
+  'filter.match.original': '仅原文',
+  'filter.match.translated': '仅译文',
 
   // Headers and network profiles
   'header.cookie': '不能设置 {name} 请求头，请改用 Cookie 凭据',
@@ -1966,6 +1971,7 @@ const messages: LocaleMessages = {
   'bundle.filterHint': '在各成员自己的过滤之后，对合并后的条目逐条判断。不会删除已保存的条目。',
   'bundle.filterSource': '同时匹配来源订阅名称',
   'bundle.filterSourceHint': '用于只要或排除某些来源：关键词也会在条目所属订阅的名称上匹配。',
+  'bundle.filterMatchHint': '对已开启翻译的成员生效；未翻译成员始终按原文匹配。',
   'bundle.tag.dedupe.off': '不去重',
   'bundle.tag.dedupe.link': '去重：相同链接',
   'bundle.tag.dedupe.url': '去重：忽略追踪参数',

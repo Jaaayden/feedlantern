@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import vm from 'node:vm';
 import { DomUtils, parseDocument } from 'htmlparser2';
-import { isFeedSource, ITEM_FILTER_LIMITS, OUTPUT_LIMIT, RETENTION_LIMIT, translationEnabled } from '../shared/types.js';
-import type { Feed, FeedItem, ItemFilter, ItemOutputStatus } from '../shared/types.js';
+import { isFeedSource, ITEM_FILTER_LIMITS, ITEM_FILTER_MATCH_DEFAULT, ITEM_FILTER_MATCHES, OUTPUT_LIMIT, RETENTION_LIMIT, translationEnabled } from '../shared/types.js';
+import type { Feed, FeedItem, ItemFilter, ItemFilterMatch, ItemOutputStatus } from '../shared/types.js';
 import { LocalizedError, msg, type LocalizedText } from './i18n.js';
 import type { Param } from '../shared/i18n.js';
 
@@ -137,20 +137,47 @@ export function parseItemFilter(value: unknown): ItemFilter | null {
   if (typeof value !== 'object' || Array.isArray(value)) throw new ItemFilterError(msg('filter.invalid'));
   const record = value as Record<string, unknown>;
   if (record.regex !== undefined && typeof record.regex !== 'boolean') throw new ItemFilterError(msg('filter.invalid'));
+  if (record.match !== undefined && (typeof record.match !== 'string' || !ITEM_FILTER_MATCHES.includes(record.match as ItemFilterMatch))) throw new ItemFilterError(msg('filter.invalid'));
   const regex = record.regex === true;
+  const match = (record.match as ItemFilterMatch | undefined) ?? ITEM_FILTER_MATCH_DEFAULT;
   const include = parsePatterns(record.include, msg('filter.include'), regex);
   const exclude = parsePatterns(record.exclude, msg('filter.exclude'), regex);
-  return include.length || exclude.length ? { include, exclude, regex } : null;
+  if (!include.length && !exclude.length) return null;
+  return match === ITEM_FILTER_MATCH_DEFAULT ? { include, exclude, regex } : { include, exclude, regex, match };
 }
 
+const plainSummary = (html: string, parseHtml: boolean): string =>
+  (parseHtml ? DomUtils.textContent(parseDocument(html)) : html).replace(/\s+/g, ' ').trim().slice(0, SUMMARY_LIMIT);
+
+const uniqueFields = (values: Array<string | undefined>): string[] => {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const value of values) {
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    result.push(value);
+  }
+  return result;
+};
+
 /**
- * Title and plain-text summary as the feed publishes them. Patterns are
- * tried on each separately, so `^` and `$` anchor to the field.
+ * Title and plain-text summary a filter looks at. Patterns are tried on each
+ * separately, so `^` and `$` anchor to the field. Untranslated feeds only have
+ * original text; translated feeds follow `match` (`both`, `original`, or
+ * `translated`).
  */
-export function itemFields(feed: Feed, item: FeedItem): [string, string] {
-  const html = translationEnabled(feed) && item.contentHtml !== undefined ? item.contentHtml : item.description ?? '';
-  const summary = isFeedSource(feed) || translationEnabled(feed) ? DomUtils.textContent(parseDocument(html)) : html;
-  return [item.title.slice(0, TITLE_LIMIT), summary.replace(/\s+/g, ' ').trim().slice(0, SUMMARY_LIMIT)];
+export function itemFields(feed: Feed, item: FeedItem, match: ItemFilterMatch = ITEM_FILTER_MATCH_DEFAULT): string[] {
+  if (!translationEnabled(feed)) {
+    return uniqueFields([item.title.slice(0, TITLE_LIMIT), plainSummary(item.description ?? '', isFeedSource(feed))]);
+  }
+  const translatedTitle = (item.translatedTitle ?? item.title).slice(0, TITLE_LIMIT);
+  const translatedSummary = plainSummary(item.translatedContentHtml ?? item.contentHtml ?? '', true);
+  const hasOriginal = item.sourceTitle !== undefined || item.sourceContentHtml !== undefined || item.description !== undefined;
+  const originalTitle = item.sourceTitle?.slice(0, TITLE_LIMIT);
+  const originalSummary = hasOriginal ? plainSummary(item.sourceContentHtml ?? item.description ?? '', true) : undefined;
+  if (match === 'original') return uniqueFields([originalTitle, originalSummary]);
+  if (match === 'translated') return uniqueFields([translatedTitle, translatedSummary]);
+  return uniqueFields([translatedTitle, translatedSummary, originalTitle, originalSummary]);
 }
 
 /** `pattern` is the exclude pattern that matched; a `not-included` item matched none of the include patterns. */
@@ -227,7 +254,7 @@ export function classifyItems(feed: Feed, items: FeedItem[], override: { itemFil
   let timedOut = false;
   if (filter && (filter.include.length || filter.exclude.length)) {
     const candidates = statuses.flatMap((status, index) => status === 'published' ? [index] : []);
-    const texts = candidates.map(index => itemFields(feed, items[index]));
+    const texts = candidates.map(index => itemFields(feed, items[index], filter.match));
     const verdicts = evaluateFilter(filter, texts);
     if (verdicts === 'timeout') {
       timedOut = true;
