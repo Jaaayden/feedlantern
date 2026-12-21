@@ -39,15 +39,17 @@ export class FeedLanternError extends Error {
   readonly hint?: string;
   readonly method?: string;
   readonly path?: string;
+  readonly requiredPermission?: string;
   /** Extra data shown with the error, such as the per-item results of a batch. */
   readonly data?: unknown;
 
-  constructor(details: ErrorDetails & { data?: unknown }) {
+  constructor(details: ErrorDetails & { data?: unknown; requiredPermission?: string }) {
     super(details.message);
     this.name = 'FeedLanternError';
     this.code = details.code;
     this.status = details.status;
-    this.hint = details.hint ?? hintFor(details.code);
+    this.requiredPermission = details.requiredPermission;
+    this.hint = details.hint ?? (details.requiredPermission ? t('hint.permission_required', { permission: details.requiredPermission }) : hintFor(details.code));
     this.method = details.method;
     this.path = details.path;
     this.data = details.data;
@@ -57,9 +59,10 @@ export class FeedLanternError extends Error {
     return exitCodeFor(this.code);
   }
 
-  toJSON(): ErrorDetails & { data?: unknown } {
+  toJSON(): ErrorDetails & { data?: unknown; requiredPermission?: string } {
     return {
       code: this.code, status: this.status, message: this.message,
+      ...(this.requiredPermission ? { requiredPermission: this.requiredPermission } : {}),
       ...(this.hint ? { hint: this.hint } : {}),
       ...(this.method ? { method: this.method } : {}),
       ...(this.path ? { path: this.path } : {}),
@@ -71,7 +74,7 @@ export class FeedLanternError extends Error {
 export function exitCodeFor(code: ClientErrorCode): number {
   switch (code) {
     case 'usage': case 'not_configured': return EXIT.usage;
-    case 'unauthorized': case 'forbidden': case 'token_read_only': case 'token_not_allowed': return EXIT.auth;
+    case 'unauthorized': case 'forbidden': case 'token_read_only': case 'token_not_allowed': case 'permission_denied': case 'scope_denied': return EXIT.auth;
     case 'validation': case 'not_found': case 'conflict': case 'too_large': case 'rate_limited': case 'source_not_feed': case 'pubmed_query_invalid': return EXIT.rejected;
     case 'server_error': case 'upstream_error': case 'unavailable': case 'bad_response': return EXIT.server;
     case 'network': case 'timeout': return EXIT.network;

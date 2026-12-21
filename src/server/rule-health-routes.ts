@@ -25,7 +25,7 @@ export interface RuleHealthRouteContext {
   cookies: (feed: Feed) => Cookie[];
   /** The feed's network profile, the same one its refreshes use. */
   network: (feed: Feed) => FetchNetworkOptions | undefined;
-  payload: (feed: Feed) => { feed: Feed; feedUrl: string };
+  payload: (feed: Feed, request?: FastifyRequest) => { feed: Feed; feedUrl?: string };
 }
 
 /**
@@ -80,6 +80,6 @@ export function registerRuleHealthRoutes(app: FastifyInstance, context: RuleHeal
   app.post('/api/feeds/:id/health/ignore', async request => {
     const feed = websiteFeed(request);
     store.ruleHealth.ignore(feed.id);
-    return context.payload(store.getFeed(feed.id)!);
+    return context.payload(store.getFeed(feed.id)!, request);
   });
 }

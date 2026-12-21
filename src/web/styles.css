@@ -1680,6 +1680,24 @@ button.user-failing:hover { text-decoration: underline; text-underline-offset: 3
 .output-summary { font-size: 12.5px; color: var(--ink-2); }
 .output-summary.is-error { color: var(--danger); }
 /* Personal access tokens */
+.api-token-create { display: grid; gap: 12px; }
+.api-token-extras { display: grid; gap: 12px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-subtle, rgba(0, 0, 0, 0.02)); }
+.api-token-meta-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+.token-policy-editor { display: grid; gap: 12px; }
+.token-policy-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+.token-cap-group, .token-scope-box { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; margin: 0; }
+.token-cap-group legend, .token-scope-box legend { font-size: 12px; font-weight: 600; padding: 0 4px; color: var(--muted); }
+.token-cap-list, .token-resource-list { display: grid; gap: 6px; margin-top: 6px; }
+.token-resource-list { max-height: 180px; overflow-y: auto; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
+.token-cap-item { display: flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
+.token-scope-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+.token-policy-preview { display: grid; gap: 6px; padding: 10px 12px; border-radius: 8px; border: 1px dashed var(--border); }
+.token-preview-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.api-token-row.is-disabled { opacity: 0.72; }
+.token-desc { display: block; color: var(--muted); }
+.token-inline-panel { display: grid; gap: 10px; margin-top: 10px; padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-subtle, rgba(0, 0, 0, 0.02)); }
+.token-audit-section { display: grid; gap: 10px; justify-items: start; margin-top: 8px; }
+.token-audit-list { width: 100%; }
 .api-token-form { display: grid; grid-template-columns: minmax(180px, 2fr) minmax(130px, 1fr) minmax(120px, 1fr) auto; gap: 12px; align-items: end; }
 .api-token-created { display: grid; gap: 10px; padding: 14px; border-radius: var(--r-md); background: var(--glow-soft); border: 1px solid var(--glow-line); color: var(--accent-ink); }
 .api-token-created > .button { justify-self: start; }

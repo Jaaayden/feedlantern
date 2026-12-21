@@ -27,7 +27,7 @@ const JOBS_KEPT = 10;
 /** What a saved result is valid for: the same kind of feed, address and name (the query is read from them). */
 export const checkSignature = (feed: { sourceType?: string; url: string; name: string }) => createHash('sha256').update(JSON.stringify([feed.sourceType ?? 'website', feed.url, feed.name])).digest('hex');
 
-type JobRow = PubmedCheckJob & { ownerId: string; actorId: string };
+type JobRow = PubmedCheckJob & { ownerId: string; actorId: string; tokenId?: string };
 
 export class PubmedCheckStore {
   constructor(private readonly db: DatabaseSync) {}
@@ -42,14 +42,16 @@ export class PubmedCheckStore {
   forget(feedId: string): void { this.db.prepare('DELETE FROM pubmed_checks WHERE feed_id=?').run(feedId); }
 
   insertJob(job: JobRow): void {
-    const { ownerId, actorId, ...body } = job;
-    this.db.prepare('INSERT INTO pubmed_check_jobs(id,owner_id,actor_id,created_at,state,body_json) VALUES (?,?,?,?,?,?)').run(job.id, ownerId, actorId, job.createdAt, job.state, JSON.stringify(body));
+    const { ownerId, actorId, tokenId, ...body } = job;
+    const stored = tokenId ? { ...body, tokenId } : body;
+    this.db.prepare('INSERT INTO pubmed_check_jobs(id,owner_id,actor_id,created_at,state,body_json) VALUES (?,?,?,?,?,?)').run(job.id, ownerId, actorId, job.createdAt, job.state, JSON.stringify(stored));
     // Old jobs only matter for their results, which are kept per feed anyway.
     this.db.prepare('DELETE FROM pubmed_check_jobs WHERE owner_id=? AND id NOT IN (SELECT id FROM pubmed_check_jobs WHERE owner_id=? ORDER BY created_at DESC LIMIT ?)').run(ownerId, ownerId, JOBS_KEPT);
   }
   updateJob(job: JobRow): void {
-    const { ownerId: _owner, actorId: _actor, ...body } = job;
-    this.db.prepare('UPDATE pubmed_check_jobs SET state=?,body_json=? WHERE id=?').run(job.state, JSON.stringify(body), job.id);
+    const { ownerId: _owner, actorId: _actor, tokenId, ...body } = job;
+    const stored = tokenId ? { ...body, tokenId } : body;
+    this.db.prepare('UPDATE pubmed_check_jobs SET state=?,body_json=? WHERE id=?').run(job.state, JSON.stringify(stored), job.id);
   }
   job(id: string): JobRow | undefined {
     const row = this.db.prepare('SELECT * FROM pubmed_check_jobs WHERE id=?').get(id);
@@ -83,6 +85,10 @@ export interface PubmedCheckRunnerDeps {
   keyConfigured(): boolean;
   /** Aborts the owner's work when the account is disabled or deleted. */
   ownerSignal(ownerId: string): AbortSignal;
+  /** Optional token authorization re-check before each queued feed is processed. */
+  tokenCheck?(tokenId: string, ownerId: string, feedId: string): boolean;
+  /** Optional abort signal triggered when the initiating token is disabled or narrowed. */
+  tokenSignal?(tokenId: string): AbortSignal;
   describe(error: unknown, ownerId: string | undefined): string;
   concurrency?: number;
 }
@@ -91,7 +97,7 @@ const done = (entry: PubmedCheckEntry) => entry.state !== 'queued' && entry.stat
 
 /** Progress, counts and an estimate of the remaining time, from the feeds checked so far. */
 export function jobSnapshot(job: JobRow, keyConfigured: boolean, concurrency = PUBMED_CHECK_CONCURRENCY): PubmedCheckJob {
-  const { ownerId: _owner, actorId: _actor, ...body } = job;
+  const { ownerId: _owner, actorId: _actor, tokenId: _token, ...body } = job;
   const finished = body.entries.filter(done);
   const timed = finished.filter(entry => !entry.cached && entry.startedAt && entry.finishedAt);
   const remaining = body.entries.length - finished.length;
@@ -126,13 +132,13 @@ export class PubmedCheckRunner {
     this.pump();
   }
 
-  create(ownerId: string, actorId: string, feeds: CheckFeed[], recheck: boolean): JobRow {
+  create(ownerId: string, actorId: string, feeds: CheckFeed[], recheck: boolean, tokenId?: string): JobRow {
     const now = new Date().toISOString();
     const entries: PubmedCheckEntry[] = feeds.map(feed => {
       const cached = recheck ? undefined : this.deps.store.cached(feed.id, checkSignature(feed));
       return cached ? { feedId: feed.id, name: feed.name, state: 'done', check: cached.check, cached: true, finishedAt: cached.checkedAt } : { feedId: feed.id, name: feed.name, state: 'queued' };
     });
-    const job: JobRow = { id: `pmc_${randomUUID()}`, ownerId, actorId, createdAt: now, state: entries.some(entry => entry.state === 'queued') ? 'running' : 'done', entries, ...(entries.some(entry => entry.state === 'queued') ? {} : { finishedAt: now }) };
+    const job: JobRow = { id: `pmc_${randomUUID()}`, ownerId, actorId, ...(tokenId ? { tokenId } : {}), createdAt: now, state: entries.some(entry => entry.state === 'queued') ? 'running' : 'done', entries, ...(entries.some(entry => entry.state === 'queued') ? {} : { finishedAt: now }) };
     this.deps.store.insertJob(job);
     this.pump();
     return job;
@@ -148,8 +154,10 @@ export class PubmedCheckRunner {
   }
 
   /** Failed and canceled feeds go back in the queue. */
-  retry(job: JobRow): JobRow {
+  retry(job: JobRow, tokenId?: string): JobRow {
     let again = false;
+    if (tokenId !== undefined) job.tokenId = tokenId;
+    else delete job.tokenId;
     for (const entry of job.entries) if (entry.state === 'failed' || entry.state === 'canceled') { entry.state = 'queued'; delete entry.error; again = true; }
     if (again) { job.state = 'running'; delete job.finishedAt; }
     this.deps.store.updateJob(job);
@@ -171,15 +179,22 @@ export class PubmedCheckRunner {
       for (const entry of job.entries) {
         if (this.active >= this.concurrency) return;
         if (entry.state !== 'queued') continue;
+        if (job.tokenId && this.deps.tokenCheck && !this.deps.tokenCheck(job.tokenId, job.ownerId, entry.feedId)) {
+          entry.state = 'canceled';
+          entry.finishedAt = new Date().toISOString();
+          this.finishIfIdle(job, 'canceled');
+          this.deps.store.updateJob(job);
+          continue;
+        }
         entry.state = 'checking'; entry.startedAt = new Date().toISOString();
         this.deps.store.updateJob(job);
         this.active++;
-        void this.run(job.id, entry.feedId).finally(() => { this.active--; this.pump(); });
+        void this.run(job.id, entry.feedId, job.tokenId).finally(() => { this.active--; this.pump(); });
       }
     }
   }
 
-  private async run(jobId: string, feedId: string): Promise<void> {
+  private async run(jobId: string, feedId: string, tokenId?: string): Promise<void> {
     const key = `${jobId}:${feedId}`;
     const controller = new AbortController();
     this.controllers.set(key, controller);
@@ -189,10 +204,20 @@ export class PubmedCheckRunner {
       // A feed deleted or already converted since the job started.
       if (!feed) throw new LocalizedError(msg('error.feedNotFound'));
       if (feed.sourceType !== 'rss') throw new LocalizedError(msg('error.notPubmedRss'));
-      const signal = AbortSignal.any([controller.signal, this.deps.ownerSignal(feed.ownerId ?? 'admin')]);
+      if (tokenId && this.deps.tokenCheck && !this.deps.tokenCheck(tokenId, feed.ownerId ?? 'admin', feedId)) {
+        controller.abort();
+        throw new LocalizedError(msg('error.tokenInvalid'));
+      }
+      const signals = [controller.signal, this.deps.ownerSignal(feed.ownerId ?? 'admin')];
+      if (tokenId && this.deps.tokenSignal) signals.push(this.deps.tokenSignal(tokenId));
+      const signal = AbortSignal.any(signals);
       const check = await this.deps.check(feed, signal);
-      this.deps.store.save(feed.id, checkSignature(feed), check);
-      result = { state: 'done', check };
+      if (tokenId && this.deps.tokenCheck && !this.deps.tokenCheck(tokenId, feed.ownerId ?? 'admin', feedId)) {
+        result = { state: 'canceled' };
+      } else {
+        this.deps.store.save(feed.id, checkSignature(feed), check);
+        result = { state: 'done', check };
+      }
     } catch (error) {
       result = controller.signal.aborted ? { state: 'canceled' } : { state: 'failed', error: this.deps.describe(error, feed?.ownerId) };
     } finally { this.controllers.delete(key); }

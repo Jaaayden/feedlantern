@@ -81,7 +81,25 @@ import { Store, type CredentialValue } from './store.js';
 import { registerRuleHealthRoutes } from './rule-health-routes.js';
 import { parseBundleDedupe, parseBundleFilter } from './bundle-settings.js';
 import { exportConfigBundles, importConfigBundles, parseConfigBundles, previewConfigBundles, registerBundleRoutes } from './bundle-routes.js';
-import { API_TOKEN_LIMIT_PER_USER, API_TOKEN_MAX_DAYS, READ_METHODS, tokenAllowedRoute } from './api-tokens.js';
+import {
+  API_TOKEN_GRACE_OPTIONS,
+  API_TOKEN_LIMIT_PER_USER,
+  API_TOKEN_MAX_DAYS,
+  API_TOKEN_MAX_REMIND_DAYS,
+  READ_METHODS,
+  isPublicRoute,
+  isTokenSelfRoute,
+  routeCapability,
+  tokenAllowedRoute,
+} from './api-tokens.js';
+import {
+  effectiveCapabilities,
+  isResourceRestricted,
+  normalizeTokenPolicy,
+  TokenPolicyError,
+  type Capability,
+  type TokenPolicy,
+} from '../shared/token-policy.js';
 import { buildOpenApi } from './openapi.js';
 import type { TokenIdentity } from './api-token-log.js';
 import type { ApiTokenCallFilter } from '../shared/types.js';
@@ -163,6 +181,45 @@ async function makeBrowserService(config: ServerConfig, injected?: BrowserServic
   return new BrowserService({ allowedHosts: config.allowedHosts, dnsOverHttps: config.dnsOverHttps, backgroundConcurrency: config.backgroundConcurrency, executablePath: config.browserExecutablePath, idleTimeoutMs: config.browserIdleMs });
 }
 
+export async function deliverTokenExpiryReminders(
+  store: Store,
+  senders: NotificationSenders,
+  notifyPolicy: () => NetworkPolicy,
+  publicOrigin: string,
+  now = Date.now(),
+): Promise<number> {
+  const due = store.tokens.dueExpiryReminders(now);
+  let reminded = 0;
+  for (const item of due) {
+    const target = store.userNotificationTarget(item.userId);
+    const channels = Object.entries(target.configs) as Array<[keyof ChannelConfigs, ChannelConfigs[keyof ChannelConfigs]]>;
+    if (!channels.length) continue;
+    let sentAny = false;
+    await withLocale(target.locale ?? 'en', async () => {
+      const message = {
+        event: 'token.expiring' as const,
+        title: alertTitle('token.expiring'),
+        body: tl('notify.body.tokenExpiring', { name: item.name, prefix: item.prefix, date: item.expiresAt.slice(0, 10) }),
+        feedId: null, feedName: null, error: null,
+        time: new Date(now).toISOString(),
+        panelUrl: `${publicOrigin}/#/settings`,
+      };
+      for (const [channel, cfg] of channels) {
+        try {
+          const send = senders[channel] as ChannelSender<typeof channel>;
+          await send(cfg as never, message, { signal: AbortSignal.timeout(target.policy.timeoutSeconds * 1000), policy: notifyPolicy() });
+          sentAny = true;
+        } catch { /* retry on the next sweep */ }
+      }
+    });
+    if (sentAny) {
+      store.tokens.markExpiryReminded(item.id, new Date(now).toISOString());
+      reminded++;
+    }
+  }
+  return reminded;
+}
+
 export async function createApp(options: CreateAppOptions = {}): Promise<FastifyInstance> {
   const config = options.config ?? getConfig(options);
   await ensureDataDir(config.dataDir);
@@ -197,12 +254,19 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
   // Errors: `code` is the stable, documented reason (scripts, the CLI and MCP branch on it);
   // `message` is in the reader's language (`error` repeats it for older clients);
   // `messageKey` and `params` identify the text, so an interface can show it in its own language.
-  const sendError = (reply: FastifyReply, status: number, text: LocalizedText, code?: ApiErrorCode) => {
+  const sendError = (reply: FastifyReply, status: number, text: LocalizedText, code?: ApiErrorCode, extra?: { requiredPermission?: Capability }) => {
     const message = lt(text);
-    return reply.code(status).send({ code: code ?? specificErrorCode(text.key) ?? errorCodeForStatus(status), message, error: message, messageKey: text.key, ...(text.params ? { params: text.params } : {}) });
+    return reply.code(status).send({
+      code: code ?? specificErrorCode(text.key) ?? errorCodeForStatus(status),
+      message,
+      error: message,
+      messageKey: text.key,
+      ...(text.params ? { params: text.params } : {}),
+      ...(extra?.requiredPermission ? { requiredPermission: extra.requiredPermission } : {}),
+    });
   };
   app.setErrorHandler((error, request, reply) => {
-    if (error instanceof AppError) return sendError(reply, error.statusCode, error.text, error.code);
+    if (error instanceof AppError) return sendError(reply, error.statusCode, error.text, error.code, error.extra);
     const status = (error as { statusCode?: number }).statusCode;
     if (status === 400 || status === 413 || status === 415) return sendError(reply, status, msg('error.badRequest'));
     console.error(`Unhandled server error ${request.method} ${request.routeOptions.url ?? ''}: ${describeError(error)}`);
@@ -478,6 +542,90 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     }
   };
 
+  const currentTokenPolicy = (request: FastifyRequest): { id: string; role: 'admin' | 'user'; userId: string; scope: 'read' | 'write'; policy: TokenPolicy } | null => {
+    const context = currentSession(request);
+    if (!context?.token?.policy) return null;
+    return { id: context.token.id, role: context.role, userId: context.userId, scope: context.token.scope, policy: context.token.policy };
+  };
+  const assertCapability = (request: FastifyRequest, capability: Capability) => {
+    const context = authenticated(request);
+    if (!context.token?.policy) return;
+    const caps = effectiveCapabilities(context.role, context.token.scope, context.token.policy);
+    if (!caps.includes(capability)) {
+      throw new AppError(403, msg('error.tokenPermissionDenied', { permission: capability }), 'permission_denied', { requiredPermission: capability });
+    }
+  };
+  const assertUnrestricted = (request: FastifyRequest) => {
+    const tp = currentTokenPolicy(request);
+    if (tp && isResourceRestricted(tp.policy)) {
+      throw new AppError(403, 'error.tokenScopeDenied', 'scope_denied');
+    }
+  };
+  const canReadLinks = (request?: FastifyRequest): boolean => {
+    if (!request) return true;
+    const tp = currentTokenPolicy(request);
+    if (!tp) return true;
+    return effectiveCapabilities(tp.role, tp.scope, tp.policy).includes('links:read');
+  };
+  const feedAllowed = (request: FastifyRequest, feedId: string): boolean => {
+    const tp = currentTokenPolicy(request);
+    if (!tp || tp.policy.feedIds === null) return true;
+    return tp.policy.feedIds.includes(feedId);
+  };
+  const assertFeedAllowed = (request: FastifyRequest, feedId: string) => {
+    if (!feedAllowed(request, feedId)) throw new AppError(403, 'error.tokenScopeDenied', 'scope_denied');
+  };
+  const assertFeedIdsAllowed = (request: FastifyRequest, feedIds: readonly string[]) => {
+    const tp = currentTokenPolicy(request);
+    if (!tp || tp.policy.feedIds === null) return;
+    if (feedIds.some(id => !tp.policy.feedIds!.includes(id))) {
+      throw new AppError(403, 'error.tokenScopeDenied', 'scope_denied');
+    }
+  };
+  const bundleAllowed = (request: FastifyRequest, bundle: { id: string; feedIds: string[] }): boolean => {
+    const tp = currentTokenPolicy(request);
+    if (!tp) return true;
+    if (tp.policy.bundleIds !== null && !tp.policy.bundleIds.includes(bundle.id)) return false;
+    if (tp.policy.feedIds !== null && bundle.feedIds.some(fid => !tp.policy.feedIds!.includes(fid))) return false;
+    return true;
+  };
+  const assertBundleAllowed = (request: FastifyRequest, bundle: { id: string; feedIds: string[] }) => {
+    if (!bundleAllowed(request, bundle)) throw new AppError(403, 'error.tokenScopeDenied', 'scope_denied');
+  };
+  const assertBundleCreateAllowed = (request: FastifyRequest) => {
+    const tp = currentTokenPolicy(request);
+    if (tp && tp.policy.bundleIds !== null) throw new AppError(403, 'error.tokenScopeDenied', 'scope_denied');
+  };
+  const feedPayload = (feed: Feed, request?: FastifyRequest): { feed: Feed; feedUrl: string } => {
+    if (!canReadLinks(request)) return { feed } as { feed: Feed; feedUrl: string };
+    return { feed, feedUrl: feedUrl(currentConfig(), store, feed.id) };
+  };
+  const tokenIsAuthorized = (tokenId: string, ownerId: string, requiredCap: Capability, feedId?: string): boolean => {
+    const owner = store.tokens.getActiveById(tokenId);
+    if (!owner) return false;
+    if (!owner.policy) {
+      if (owner.userId !== ownerId && owner.role !== 'admin') return false;
+      return owner.scope === 'write';
+    }
+    const wsOk = owner.policy.workspaceIds === null
+      ? owner.userId === ownerId
+      : owner.policy.workspaceIds.includes(ownerId) && (owner.userId === ownerId || owner.role === 'admin');
+    if (!wsOk) return false;
+    if (!effectiveCapabilities(owner.role, owner.scope, owner.policy).includes(requiredCap)) return false;
+    if (feedId !== undefined && owner.policy.feedIds !== null && !owner.policy.feedIds.includes(feedId)) return false;
+    return true;
+  };
+
+  const browserOwners = new Map<string, { userId: string; actorId: string; tokenId?: string; touchedAt: number }>();
+  const closeTokenEditors = async (tokenId: string) => {
+    await Promise.allSettled([...browserOwners].filter(([, owner]) => owner.tokenId === tokenId).map(async ([sessionId]) => {
+      browserOwners.delete(sessionId); await browser.close(sessionId);
+    }));
+  };
+
+  const checkTokenExpiryReminders = (now = Date.now()) =>
+    deliverTokenExpiryReminders(store, senders, notifyPolicy, config.publicOrigin, now);
+
   const jobs = new ImportJobs(store, enqueueRefresh, async (entry, signal) => {
     if (!browser.discover) throw new AppError(501, 'error.discoverUnsupported');
     const credential = entry.credentialId ? store.getCredentialValue(entry.credentialId) : null;
@@ -490,7 +638,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     if (input.credentialId && !credential) throw new AppError(400, 'error.credentialNotFound');
     const network = networkFor(input.networkProfileId);
     return browser.scrape({ ...input, signal, cookies: credential ? cookiesForTarget(credential, input.url) : [], ...(network ? { network } : {}) });
-  }, error => lt(friendlyError(error, msg('error.detectFailed'))), config.backgroundConcurrency, (entry, signal) => { const network = networkFor(entry.networkProfileId); return getRss(entry.url, { signal, ...(network ? { network } : {}) }); }, () => translations.wake());
+  }, error => lt(friendlyError(error, msg('error.detectFailed'))), config.backgroundConcurrency, (entry, signal) => { const network = networkFor(entry.networkProfileId); return getRss(entry.url, { signal, ...(network ? { network } : {}) }); }, () => translations.wake(),
+  (tokenId, ownerId) => tokenIsAuthorized(tokenId, ownerId, 'jobs:write'),
+  tokenId => store.tokenSignal(tokenId));
 
   // Requests made with a token, for its call log. Browser (cookie) sessions are not logged.
   const tokenCalls = new WeakMap<FastifyRequest, TokenIdentity>();
@@ -518,7 +668,18 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
       }
       const route = request.routeOptions.url;
       if (route && !tokenAllowedRoute(request.method, route)) throw new AppError(403, 'error.tokenRouteForbidden');
-      if (owner.scope === 'read' && !READ_METHODS.has(request.method)) throw new AppError(403, 'error.readOnlyToken');
+      if (owner.policy === null) {
+        if (owner.scope === 'read' && !READ_METHODS.has(request.method)) throw new AppError(403, 'error.readOnlyToken');
+        return;
+      }
+      if (route && !isPublicRoute(request.method, route) && !isTokenSelfRoute(request.method, route)) {
+        const cap = routeCapability(request.method, route);
+        if (!cap) throw new AppError(403, 'error.tokenRouteForbidden');
+        const effective = effectiveCapabilities(owner.role, owner.scope, owner.policy);
+        if (!effective.includes(cap)) {
+          throw new AppError(403, msg('error.tokenPermissionDenied', { permission: cap }), 'permission_denied', { requiredPermission: cap });
+        }
+      }
       return;
     }
     const requestHost = Array.isArray(request.headers.host) ? request.headers.host[0] : request.headers.host;
@@ -536,6 +697,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     const durationMs = reply.elapsedTime;
     // Only the route template is kept, never the raw path or query string.
     store.tokenLog.record({ ...identity, at: new Date(Date.now() - durationMs).toISOString(), method: request.method, route: request.routeOptions.url ?? null, status: reply.statusCode, durationMs, ip: request.ip || null });
+    if (reply.statusCode !== 401 && reply.statusCode !== 429) {
+      try { store.tokens.noteCall(identity.tokenId, request.ip || null); } catch { /* never break responses */ }
+    }
   });
 
   app.addHook('onSend', async (request, reply, payload) => {
@@ -639,13 +803,20 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     return authState(store, config, null);
   });
 
-  const browserOwners = new Map<string, { userId: string; actorId: string; touchedAt: number }>();
   const workspace = (request: FastifyRequest, active = false) => {
     const actor = authenticated(request);
     const header = request.headers['x-feedlantern-user'];
     if (header !== undefined && (typeof header !== 'string' || !header)) throw new AppError(400, 'error.workspaceUserInvalid');
     const id = header ?? actor.userId;
     if (id !== actor.userId && actor.role !== 'admin') throw new AppError(403, 'error.adminOnlyUsers');
+    if (actor.token?.policy) {
+      const ws = actor.token.policy.workspaceIds;
+      if (ws === null) {
+        if (id !== actor.userId) throw new AppError(403, 'error.tokenScopeDenied', 'scope_denied');
+      } else if (!ws.includes(id)) {
+        throw new AppError(403, 'error.tokenScopeDenied', 'scope_denied');
+      }
+    }
     const user = store.getUser(id);
     if (!user) throw new AppError(404, 'error.userNotFound');
     if (active && !user.enabled) throw new AppError(409, 'error.userDisabled');
@@ -653,7 +824,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
   };
   const operationSignal = (request: FastifyRequest) => {
     const context = workspace(request, true);
-    return AbortSignal.any([store.userSignal(context.actorId), store.userSignal(context.userId)]);
+    const signals = [store.userSignal(context.actorId), store.userSignal(context.userId)];
+    if (context.token) signals.push(store.tokenSignal(context.token.id));
+    return AbortSignal.any(signals);
   };
   const closeUserEditors = async (id: string) => {
     await Promise.allSettled([...browserOwners].filter(([, owner]) => owner.userId === id || owner.actorId === id).map(async ([sessionId]) => {
@@ -663,12 +836,19 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
   const requireOwned = (request: FastifyRequest, table: 'feeds' | 'credentials' | 'import_jobs' | 'network_profiles', id: string) => {
     const context = workspace(request);
     if (!store.owns(table, id, context.userId)) throw new AppError(404, table === 'feeds' ? 'error.feedNotFound' : table === 'credentials' ? 'error.credentialNotFound' : table === 'network_profiles' ? 'error.networkProfileNotFound' : 'error.importJobNotFound');
+    if (table === 'feeds') assertFeedAllowed(request, id);
     return context;
   };
   const resourceGuard = (request: FastifyRequest, table?: 'feeds' | 'credentials' | 'import_jobs' | 'network_profiles') => {
     const context = authenticated(request);
     // The request hook already enforces this; repeated here so no route depends on that alone.
-    if (context.token && !tokenAllowedRoute(request.method, request.routeOptions.url ?? '')) throw new AppError(403, 'error.tokenRouteForbidden');
+    const route = request.routeOptions.url ?? '';
+    if (context.token && !tokenAllowedRoute(request.method, route)) throw new AppError(403, 'error.tokenRouteForbidden');
+    if (context.token?.policy && route && !isPublicRoute(request.method, route) && !isTokenSelfRoute(request.method, route)) {
+      const cap = routeCapability(request.method, route);
+      if (!cap) throw new AppError(403, 'error.tokenRouteForbidden');
+      assertCapability(request, cap);
+    }
     if (request.method !== 'GET' && request.method !== 'HEAD') requireCsrf(request, store, context);
     const id = asRecord(request.params).id;
     if (table && typeof id === 'string') requireOwned(request, table, id);
@@ -677,6 +857,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
   const adminGuard = (request: FastifyRequest) => {
     const context = resourceGuard(request);
     if (context.role !== 'admin') throw new AppError(403, 'error.adminOnly');
+    assertUnrestricted(request);
     return context;
   };
   const checkCredential = (request: FastifyRequest, id: unknown) => {
@@ -691,7 +872,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
       requireOwned(request, 'network_profiles', id);
     }
   };
-  const credentialsGuard = (request: FastifyRequest) => { const actor = resourceGuard(request, 'credentials'); workspace(request, request.method === 'POST'); return actor; };
+  const credentialsGuard = (request: FastifyRequest) => { const actor = resourceGuard(request, 'credentials'); assertUnrestricted(request); workspace(request, request.method === 'POST'); return actor; };
 
   // Token management needs the browser session: a token can never mint or revoke tokens.
   const sessionGuard = (request: FastifyRequest) => {
@@ -711,6 +892,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     const userId = tokenWorkspace(request);
     const usage = store.tokenLog.usage(userId, Date.now() - 86_400_000);
     return store.tokens.list(userId).map(token => ({ ...token, usage24h: usage.get(token.id) ?? { calls: 0, failures: 0 } }));
+  });
+  app.get('/api/tokens/audit', async request => {
+    const userId = tokenWorkspace(request);
+    return { items: store.tokens.listAudit(userId) };
   });
   const tokenCallLog = (request: FastifyRequest, userId: string, tokenId: string) => {
     const query = asRecord(request.query);
@@ -747,19 +932,99 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     const { userId, id } = presentedToken(request);
     return tokenCallLog(request, userId, id);
   });
+  const parseTokenPolicyInput = (raw: unknown, role: 'admin' | 'user', ownerId: string): TokenPolicy | null => {
+    if (raw === undefined || raw === null) return null;
+    let parsed: TokenPolicy;
+    try { parsed = normalizeTokenPolicy(raw); }
+    catch { throw new AppError(400, 'error.tokenPolicyInvalid'); }
+    if (parsed.workspaceIds && role !== 'admin' && parsed.workspaceIds.some(id => id !== ownerId)) {
+      throw new AppError(403, 'error.adminOnlyUsers');
+    }
+    return parsed;
+  };
+  const parseRemindDays = (raw: unknown): number | null => {
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1 || raw > API_TOKEN_MAX_REMIND_DAYS) {
+      throw new AppError(400, msg('error.tokenRemindDaysInvalid', { max: API_TOKEN_MAX_REMIND_DAYS }));
+    }
+    return raw;
+  };
+  const parseTokenDescription = (raw: unknown): string => {
+    if (raw === undefined || raw === null) return '';
+    if (typeof raw !== 'string' || raw.length > 200) throw new AppError(400, 'error.badRequest');
+    return raw.trim();
+  };
   app.post('/api/tokens', async request => {
-    const { userId } = ownTokens(request);
+    const actor = ownTokens(request);
+    const { userId } = actor;
     const body = asRecord(request.body);
     const name = asNonEmptyString(typeof body.name === 'string' ? body.name.trim() : body.name, msg('label.tokenName'), 100);
-    if (body.scope !== 'read' && body.scope !== 'write') throw new AppError(400, 'error.tokenScopeInvalid');
+    const hasPolicy = body.policy !== undefined && body.policy !== null;
+    if (!hasPolicy && body.scope !== 'read' && body.scope !== 'write') throw new AppError(400, 'error.tokenScopeInvalid');
+    if (hasPolicy && body.scope !== undefined && body.scope !== 'read' && body.scope !== 'write') throw new AppError(400, 'error.tokenScopeInvalid');
+    const policy = parseTokenPolicyInput(body.policy, actor.role, userId);
+    const scope = policy ? 'write' : (body.scope as 'read' | 'write');
+    const description = parseTokenDescription(body.description);
+    const remindDays = parseRemindDays(body.remindDays);
     const days = body.expiresInDays === undefined || body.expiresInDays === null ? null : body.expiresInDays;
     if (days !== null && (typeof days !== 'number' || !Number.isInteger(days) || days < 1 || days > API_TOKEN_MAX_DAYS)) throw new AppError(400, msg('error.tokenDays', { max: API_TOKEN_MAX_DAYS }));
     if (store.tokens.count(userId) >= API_TOKEN_LIMIT_PER_USER) throw new AppError(409, msg('error.tokenLimit', { max: API_TOKEN_LIMIT_PER_USER }));
-    return store.tokens.create(userId, { name, scope: body.scope, expiresAt: days === null ? null : new Date(Date.now() + days * 86_400_000).toISOString() });
+    return store.tokens.create(userId, { name, scope, description, policy, remindDays, expiresAt: days === null ? null : new Date(Date.now() + days * 86_400_000).toISOString() }, actor.userId);
+  });
+  app.patch('/api/tokens/:id', async request => {
+    const actor = ownTokens(request);
+    const { userId } = actor;
+    const id = String(asRecord(request.params).id);
+    const body = asRecord(request.body);
+    if (!Object.keys(body).length) throw new AppError(400, 'error.badRequest');
+    const allowedKeys = new Set(['name', 'description', 'enabled', 'expiresInDays', 'policy', 'remindDays']);
+    if (Object.keys(body).some(k => !allowedKeys.has(k))) throw new AppError(400, 'error.badRequest');
+    const patch: Parameters<typeof store.tokens.update>[2] = {};
+    if ('name' in body) patch.name = asNonEmptyString(typeof body.name === 'string' ? body.name.trim() : body.name, msg('label.tokenName'), 100);
+    if ('description' in body) patch.description = parseTokenDescription(body.description);
+    if ('enabled' in body) {
+      if (typeof body.enabled !== 'boolean') throw new AppError(400, 'error.enabledRequired');
+      patch.enabled = body.enabled;
+    }
+    if ('expiresInDays' in body) {
+      const days = body.expiresInDays === null ? null : body.expiresInDays;
+      if (days !== null && (typeof days !== 'number' || !Number.isInteger(days) || days < 1 || days > API_TOKEN_MAX_DAYS)) {
+        throw new AppError(400, msg('error.tokenDays', { max: API_TOKEN_MAX_DAYS }));
+      }
+      patch.expiresAt = days === null ? null : new Date(Date.now() + days * 86_400_000).toISOString();
+    }
+    if ('policy' in body) patch.policy = parseTokenPolicyInput(body.policy, actor.role, userId);
+    if ('remindDays' in body) patch.remindDays = parseRemindDays(body.remindDays);
+    const updated = store.tokens.update(userId, id, patch, actor.userId);
+    if (!updated) throw new AppError(404, 'error.tokenNotFound');
+    if (updated.invalidated) {
+      store.abortToken(id);
+      if (updated.token.enabled === false || !(updated.token.effectiveCapabilities ?? []).includes('browser:run')) {
+        await closeTokenEditors(id);
+      }
+    }
+    return { ...updated.token, usage24h: store.tokenLog.usage(userId, Date.now() - 86_400_000).get(id) ?? { calls: 0, failures: 0 } };
+  });
+  app.post('/api/tokens/:id/rotate', async request => {
+    const actor = ownTokens(request);
+    const { userId } = actor;
+    const id = String(asRecord(request.params).id);
+    const body = asRecord(request.body);
+    const grace = body.graceSeconds === undefined ? 0 : body.graceSeconds;
+    if (typeof grace !== 'number' || !(API_TOKEN_GRACE_OPTIONS as readonly number[]).includes(grace)) {
+      throw new AppError(400, 'error.tokenGraceInvalid');
+    }
+    const rotated = store.tokens.rotate(userId, id, grace, actor.userId);
+    if (!rotated) throw new AppError(404, 'error.tokenNotFound');
+    if (grace === 0) store.abortToken(id);
+    return rotated;
   });
   app.delete('/api/tokens/:id', async request => {
-    const { userId } = ownTokens(request);
-    if (!store.tokens.revoke(userId, String(asRecord(request.params).id))) throw new AppError(404, 'error.tokenNotFound');
+    const actor = ownTokens(request);
+    const id = String(asRecord(request.params).id);
+    if (!store.tokens.revoke(actor.userId, id, actor.userId)) throw new AppError(404, 'error.tokenNotFound');
+    store.abortToken(id);
+    await closeTokenEditors(id);
     return { ok: true };
   });
 
@@ -858,14 +1123,14 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
       throw new AppError(502, msg('error.testFailed', { what: msg(`channel.check.${channel}`) }));
     }
   };
-  app.get('/api/notifications', async request => { resourceGuard(request); return notificationSummary(workspace(request).userId); });
+  app.get('/api/notifications', async request => { resourceGuard(request); assertUnrestricted(request); return notificationSummary(workspace(request).userId); });
   app.put('/api/notifications', async request => {
-    resourceGuard(request); const { userId } = workspace(request);
+    resourceGuard(request); assertUnrestricted(request); const { userId } = workspace(request);
     store.setNotifications(userId, parseNotifications(userId, request.body)); notifier.wake();
     return notificationSummary(userId);
   });
   app.post('/api/notifications/test', async request => {
-    resourceGuard(request); const { userId, target } = workspace(request, true);
+    resourceGuard(request); assertUnrestricted(request); const { userId, target } = workspace(request, true);
     const body = asRecord(request.body), channel = body.channel;
     if (channel !== 'bark' && channel !== 'webhook' && channel !== 'ntfy' && channel !== 'telegram') throw new AppError(400, 'error.notificationChannelInvalid');
     const { channel: _channel, ...fields } = body;
@@ -880,14 +1145,14 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     return { ok: true };
   });
   // Bark-only endpoints kept for existing API clients.
-  app.get('/api/notifications/bark', async request => { resourceGuard(request); return barkSummary(workspace(request).userId); });
+  app.get('/api/notifications/bark', async request => { resourceGuard(request); assertUnrestricted(request); return barkSummary(workspace(request).userId); });
   app.put('/api/notifications/bark', async request => {
-    resourceGuard(request); const { userId } = workspace(request);
+    resourceGuard(request); assertUnrestricted(request); const { userId } = workspace(request);
     store.setBark(userId, parseBark(userId, request.body)); notifier.wake();
     return barkSummary(userId);
   });
   app.post('/api/notifications/bark/test', async request => {
-    resourceGuard(request); const { userId, target } = workspace(request, true);
+    resourceGuard(request); assertUnrestricted(request); const { userId, target } = workspace(request, true);
     const value = parseBark(userId, request.body, true);
     if (!value.url) throw new AppError(400, 'error.barkUrlRequired');
     await sendTest('bark', { url: value.url }, value.timeoutSeconds, target.username, operationSignal(request));
@@ -920,7 +1185,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     return { ok: true };
   });
 
-  const profilesGuard = (request: FastifyRequest) => { const actor = resourceGuard(request, 'network_profiles'); workspace(request, request.method === 'POST'); return actor; };
+  const profilesGuard = (request: FastifyRequest) => { const actor = resourceGuard(request, 'network_profiles'); assertUnrestricted(request); workspace(request, request.method === 'POST'); return actor; };
   const policyFor = () => new NetworkPolicy({ allowedHosts: config.allowedHosts, dnsOverHttps: config.dnsOverHttps });
   const parseProfile = async (body: unknown, existingId?: string) => {
     const existing = existingId ? store.getNetworkProfile(existingId) : null;
@@ -981,14 +1246,21 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     return context;
   };
 
-  const feedPayload = (feed: Feed): { feed: Feed; feedUrl: string } => ({ feed, feedUrl: feedUrl(currentConfig(), store, feed.id) });
   app.get('/api/dashboard', async request => {
     feedsGuard(request);
+    assertUnrestricted(request);
     const days = Number(asRecord(request.query).days ?? 30);
     if (![7, 30, 90].includes(days)) throw new AppError(400, 'error.dashboardPeriodInvalid');
     return store.activity.read(workspace(request).userId, days as DashboardPeriod);
   });
-  app.get('/api/feeds', async (request): Promise<Feed[]> => { feedsGuard(request); return store.listFeeds(workspace(request).userId); });
+  app.get('/api/feeds', async (request): Promise<Feed[]> => {
+    feedsGuard(request);
+    const list = store.listFeeds(workspace(request).userId);
+    const tp = currentTokenPolicy(request);
+    if (!tp || tp.policy.feedIds === null) return list;
+    const allowed = new Set(tp.policy.feedIds);
+    return list.filter(feed => allowed.has(feed.id));
+  });
   const backupGuard = (request: FastifyRequest, allowSetup = false) => {
     const body = asRecord(request.body);
     if (!limiter.allowed(request.ip)) throw new AppError(429, 'error.tooManyVerifications');
@@ -1195,9 +1467,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
       return result;
     });
   });
-  app.get('/api/import-jobs', async request => { feedsGuard(request); return store.listImportJobs(workspace(request).userId); });
+  app.get('/api/import-jobs', async request => { feedsGuard(request); assertUnrestricted(request); return store.listImportJobs(workspace(request).userId); });
   app.post('/api/import-jobs', async request => {
-    feedsGuard(request);
+    const actor = feedsGuard(request);
+    assertUnrestricted(request);
     const body = asRecord(request.body);
     if (body.sourceType !== undefined && !['website', 'rss'].includes(String(body.sourceType))) throw new AppError(400, 'error.sourceTypeInvalid');
     const mode = parseTranslationMode(body.translationMode);
@@ -1220,22 +1493,25 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
       }
       return { url, credentialId, networkProfileId, sourceType, translationMode, targetLanguage, translationProvider, intervalMinutes: asInteger(body.intervalMinutes, msg('label.interval'), 5, 1440, 60) };
     });
-    return jobs.create(entries, workspace(request, true).userId, authenticated(request).userId);
+    return jobs.create(entries, workspace(request, true).userId, actor.userId, actor.token?.id);
   });
   app.post('/api/import-jobs/:id/:action', async request => {
-    feedsGuard(request);
+    const actor = feedsGuard(request);
+    assertUnrestricted(request);
     const { id, action } = request.params as { id: string; action: string };
     const body = asRecord(request.body);
     if (action === 'confirm') {
-      const feed = await jobs.confirm(id, asNonEmptyString(body.entryId, 'entryId', 200), parseFeedInput(body.input), () => feedsGuard(request), authenticated(request).userId);
+      assertCapability(request, 'feeds:write');
+      const feed = await jobs.confirm(id, asNonEmptyString(body.entryId, 'entryId', 200), parseFeedInput(body.input), () => { feedsGuard(request); assertCapability(request, 'feeds:write'); }, actor.userId);
       if (!feed) throw new AppError(404, 'error.feedDeleted');
-      return feedPayload(feed);
+      return feedPayload(feed, request);
     }
     if (action !== 'cancel' && action !== 'retry') throw new AppError(400, 'error.jobActionInvalid');
-    return jobs.update(id, action, asOptionalString(body.entryId, 'entryId', 200), authenticated(request).userId);
+    return jobs.update(id, action, asOptionalString(body.entryId, 'entryId', 200), actor.userId, actor.token?.id);
   });
   app.post('/api/settings/bark/test', async request => {
     adminGuard(request);
+    assertUnrestricted(request);
     const input = asRecord(request.body);
     const settings = parseSettings({ ...store.getSettings(), bark: { ...store.getBark(authenticated(request).userId), ...input, enabled: false } });
     if (!settings.bark.url) throw new AppError(400, 'error.barkUrlRequired');
@@ -1337,7 +1613,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
       const feed = store.updateFeedSettings(id, input);
       if (!feed) throw new AppError(404, 'error.feedNotFound');
       translations.wake();
-      return feedPayload(feed);
+      return feedPayload(feed, request);
     });
   });
   app.post('/api/feeds/:id/output-preview', async request => {
@@ -1357,11 +1633,29 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     const settingsBody = asRecord(body.settings);
     if (action === 'settings' && Object.keys(settingsBody).some(key => !['translationMode', 'targetLanguage', 'translationProvider', 'intervalMinutes', 'outputLimit', 'retentionLimit', 'itemFilter'].includes(key))) throw new AppError(400, 'error.bulkSettingsInvalid');
     const settingsInput = action === 'settings' ? parseFeedSettings(settingsBody) : undefined;
+    // Check per-action capability and atomic feedIds scope BEFORE any write or refresh.
+    const bulkCap: Record<string, Capability> = {
+      copy: 'links:read',
+      pause: 'feeds:write',
+      resume: 'feeds:write',
+      settings: 'feeds:write',
+      refresh: 'feeds:refresh',
+      delete: 'feeds:delete',
+    };
+    assertCapability(request, bulkCap[String(action)]);
+    const tp = currentTokenPolicy(request);
+    if (tp && tp.policy.feedIds !== null) {
+      const uniqueIds = [...new Set(body.ids as string[])];
+      const allowed = new Set(tp.policy.feedIds);
+      if (uniqueIds.some(id => !allowed.has(id))) {
+        throw new AppError(403, 'error.tokenScopeDenied', 'scope_denied');
+      }
+    }
     if (action === 'refresh') {
       const results = await Promise.all([...new Set(body.ids as string[])].map(async id => {
         try {
           requireOwned(request, 'feeds', id);
-          const feed = await doRefresh(id, false, 'manual', () => { requireOwned(request, 'feeds', id); return operationSignal(request); });
+          const feed = await doRefresh(id, false, 'manual', () => { feedsGuard(request); assertCapability(request, 'feeds:refresh'); requireOwned(request, 'feeds', id); return operationSignal(request); });
           if (!feed) return { id, ok: false, error: tl('error.feedNotFound') };
           return feed.lastError ? { id, ok: false, error: feed.lastError } : { id, ok: true };
         } catch (error) { return { id, ok: false, error: lt(friendlyError(error, msg('error.actionFailed'))) }; }
@@ -1456,7 +1750,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
   const pubmedJobs = new PubmedCheckRunner({
     store: store.pubmedChecks, getFeed: id => store.getFeed(id),
     check: async (feed, signal) => ({ ...await checkFeed(feed as Feed, signal), feedId: feed.id, name: feed.name }), keyConfigured: () => !!store.getSettings().ncbi.apiKey,
-    ownerSignal: id => store.userSignal(id), describe: (error, ownerId) => withLocale(() => store.ownerLocale(ownerId), () => describeFailure(error)),
+    ownerSignal: id => store.userSignal(id),
+    tokenCheck: (tokenId, ownerId, feedId) => tokenIsAuthorized(tokenId, ownerId, 'jobs:write', feedId),
+    tokenSignal: tokenId => store.tokenSignal(tokenId),
+    describe: (error, ownerId) => withLocale(() => store.ownerLocale(ownerId), () => describeFailure(error)),
   });
   /**
    * Turns a PubMed RSS feed into a PubMed search with this query; everything
@@ -1501,22 +1798,28 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     feedsGuard(request);
     const body = asRecord(request.body);
     const feed = await convertToPubmed(String((request.params as { id: string }).id), body.query, body.limit, () => feedsGuard(request), body.rename === true);
-    return feedPayload(feed);
+    return feedPayload(feed, request);
   });
 
   // Background check jobs for many PubMed RSS feeds.
   const pubmedJob = (request: FastifyRequest) => {
     const job = store.pubmedChecks.job(String((request.params as { jobId: string }).jobId));
     if (!job || job.ownerId !== workspace(request).userId) throw new AppError(404, 'error.pubmedJobNotFound');
+    assertFeedIdsAllowed(request, job.entries.map(entry => entry.feedId));
     return job;
   };
   const jobView = (job: Parameters<typeof jobSnapshot>[0]) => jobSnapshot(job, !!store.getSettings().ncbi.apiKey, pubmedJobs.concurrency);
   app.post('/api/pubmed-checks', async request => {
-    feedsGuard(request);
+    const actor = feedsGuard(request);
     const body = asRecord(request.body);
     const context = workspace(request, true);
     const owned = store.listFeeds(context.userId).filter(feed => feed.sourceType === 'rss' && pubmedRssSource(feed.url));
     if (body.feedIds !== undefined && (!Array.isArray(body.feedIds) || body.feedIds.length > 1000 || !body.feedIds.every(id => typeof id === 'string'))) throw new AppError(400, 'error.selectFeeds');
+    if (Array.isArray(body.feedIds)) assertFeedIdsAllowed(request, body.feedIds as string[]);
+    const tp = currentTokenPolicy(request);
+    if (!body.feedIds && tp && tp.policy.feedIds !== null) {
+      assertFeedIdsAllowed(request, owned.map(feed => feed.id));
+    }
     const wanted = Array.isArray(body.feedIds) ? new Set(body.feedIds as string[]) : undefined;
     const feeds = wanted ? owned.filter(feed => wanted.has(feed.id)) : owned;
     if (!feeds.length) throw new AppError(400, 'error.noPubmedRssFeeds');
@@ -1524,21 +1827,29 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     const running = store.pubmedChecks.latestJob(context.userId);
     if (running?.state === 'running' && body.recheck !== true && feeds.every(feed => running.entries.some(entry => entry.feedId === feed.id))) return jobView(running);
     if (running?.state === 'running') pubmedJobs.cancel(running);
-    return jobView(pubmedJobs.create(context.userId, context.actorId, feeds, body.recheck === true));
+    return jobView(pubmedJobs.create(context.userId, context.actorId, feeds, body.recheck === true, actor.token?.id));
   });
   app.get('/api/pubmed-checks/latest', async request => {
     feedsGuard(request);
     const job = store.pubmedChecks.latestJob(workspace(request).userId);
+    if (job) {
+      const tp = currentTokenPolicy(request);
+      if (tp && tp.policy.feedIds !== null && job.entries.some(entry => !tp.policy.feedIds!.includes(entry.feedId))) {
+        return { job: null };
+      }
+    }
     return { job: job ? jobView(job) : null };
   });
   app.get('/api/pubmed-checks/:jobId', async request => { feedsGuard(request); return jobView(pubmedJob(request)); });
   app.post('/api/pubmed-checks/:jobId/cancel', async request => { feedsGuard(request); return jobView(pubmedJobs.cancel(pubmedJob(request))); });
-  app.post('/api/pubmed-checks/:jobId/retry', async request => { feedsGuard(request); return jobView(pubmedJobs.retry(pubmedJob(request))); });
+  app.post('/api/pubmed-checks/:jobId/retry', async request => { const actor = feedsGuard(request); return jobView(pubmedJobs.retry(pubmedJob(request), actor.token?.id)); });
   // Converts the job's verified feeds (or the listed ones among them), one after another; already converted ones succeed again.
   app.post('/api/pubmed-checks/:jobId/convert', async request => {
     feedsGuard(request);
+    assertCapability(request, 'feeds:write');
     const body = asRecord(request.body);
     if (body.feedIds !== undefined && (!Array.isArray(body.feedIds) || !body.feedIds.every(id => typeof id === 'string'))) throw new AppError(400, 'error.selectFeeds');
+    if (Array.isArray(body.feedIds)) assertFeedIdsAllowed(request, body.feedIds as string[]);
     const wanted = Array.isArray(body.feedIds) ? new Set(body.feedIds as string[]) : undefined;
     const job = pubmedJob(request);
     const results: Array<{ feedId: string; ok: boolean; error?: string }> = [];
@@ -1546,7 +1857,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
       if (wanted && !wanted.has(entry.feedId)) continue;
       if (!entry.check || entry.check.status !== 'verified' || !(entry.state === 'done' || entry.state === 'converted')) { if (wanted) results.push({ feedId: entry.feedId, ok: false, error: tl('pubmedConvert.needsReview') }); continue; }
       try {
-        await convertToPubmed(entry.feedId, entry.check.query, entry.check.limit, () => feedsGuard(request), body.rename === true);
+        await convertToPubmed(entry.feedId, entry.check.query, entry.check.limit, () => { feedsGuard(request); assertCapability(request, 'feeds:write'); assertFeedAllowed(request, entry.feedId); }, body.rename === true);
         results.push({ feedId: entry.feedId, ok: true });
         const current = store.pubmedChecks.job(job.id)!;
         const row = current.entries.find(item => item.feedId === entry.feedId);
@@ -1613,19 +1924,20 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     const feed = store.getFeed(id);
     if (!feed || !translationEnabled(feed)) throw new AppError(404, 'error.translationFeedNotFound');
     store.translations.retry(id, authenticated(request).userId); translations.retry();
-    return feedPayload(store.getFeed(id)!);
+    return feedPayload(store.getFeed(id)!, request);
   });
   app.post('/api/feeds', async (request) => {
     feedsGuard(request);
+    assertUnrestricted(request);
     const input = parseFeedInput(request.body);
     if (input.credentialId && !store.getCredentialSummary(input.credentialId)) throw new AppError(400, 'error.credentialNotFound');
     const created = store.createFeed(input, workspace(request).userId);
     if (isFeedSource(input)) {
       void doRefresh(created.feed.id, false, 'create', () => operationSignal(request)).catch(() => {});
-      return feedPayload(created.feed);
+      return feedPayload(created.feed, request);
     }
     const refreshed = await doRefresh(created.feed.id, false, 'create', () => operationSignal(request));
-    return feedPayload(refreshed ?? created.feed);
+    return feedPayload(refreshed ?? created.feed, request);
   });
   app.get('/api/feeds/:id/logs', async request => {
     feedsGuard(request);
@@ -1649,7 +1961,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     if (!feed) throw new AppError(404, 'error.feedNotFound');
     const items = store.getItems(feed.id);
     const status = outputStatus(feed, items);
-    return { ...feedPayload(feed), items: items.map(({ sourceContentHtml: _source, translatedContentHtml: _translated, ...rest }) => rest), ...status };
+    return { ...feedPayload(feed, request), items: items.map(({ sourceContentHtml: _source, translatedContentHtml: _translated, ...rest }) => rest), ...status };
   });
   app.put('/api/feeds/:id', async (request) => {
     feedsGuard(request);
@@ -1661,14 +1973,14 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
       const updated = store.updateFeed(id, input);
       if (!updated) throw new AppError(404, 'error.feedNotFound');
       const refreshed = store.isFeedActive(id) ? await refreshOnce(id, 'edit', operationSignal(request)) : updated;
-      return feedPayload(refreshed ?? updated);
+      return feedPayload(refreshed ?? updated, request);
     });
   });
   app.post('/api/feeds/:id/refresh', async (request) => {
     feedsGuard(request);
     const refreshed = await doRefresh(String((request.params as { id: string }).id), false, 'manual', () => { feedsGuard(request); return operationSignal(request); });
     if (!refreshed) throw new AppError(404, 'error.feedNotFound');
-    return feedPayload(refreshed);
+    return feedPayload(refreshed, request);
   });
   app.post('/api/feeds/:id/toggle', async (request) => {
     feedsGuard(request);
@@ -1677,14 +1989,14 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
       const toggled = store.toggleFeed(String((request.params as { id: string }).id));
       if (!toggled) throw new AppError(404, 'error.feedNotFound');
       const refreshed = toggled.enabled ? await refreshOnce(toggled.id, 'resume', operationSignal(request)) : toggled;
-      return feedPayload(refreshed ?? toggled);
+      return feedPayload(refreshed ?? toggled, request);
     });
   });
   app.post('/api/feeds/:id/rotate-token', async (request) => {
     feedsGuard(request);
     const rotated = store.rotateFeedToken(String((request.params as { id: string }).id));
     if (!rotated) throw new AppError(404, 'error.feedNotFound');
-    return feedPayload(rotated.feed);
+    return feedPayload(rotated.feed, request);
   });
   app.delete('/api/feeds/:id', async (request) => {
     feedsGuard(request);
@@ -1703,8 +2015,13 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     resourceGuard(request);
     const context = workspace(request, true);
     const id = asRecord(request.params).id;
-    if (typeof id === 'string' && (browserOwners.get(id)?.userId !== context.userId || browserOwners.get(id)?.actorId !== context.actorId)) throw new AppError(404, 'error.browserSessionNotFound');
-    if (typeof id === 'string') browserOwners.set(id, { userId: context.userId, actorId: context.actorId, touchedAt: Date.now() });
+    const tokenId = context.token?.id;
+    if (typeof id === 'string') {
+      const owner = browserOwners.get(id);
+      if (!owner || owner.userId !== context.userId || owner.actorId !== context.actorId) throw new AppError(404, 'error.browserSessionNotFound');
+      if (owner.tokenId && tokenId && owner.tokenId !== tokenId) throw new AppError(404, 'error.browserSessionNotFound');
+      browserOwners.set(id, { ...owner, touchedAt: Date.now() });
+    }
     checkCredential(request, asRecord(request.body).credentialId);
     checkNetworkProfile(request, asRecord(request.body).networkProfileId);
     return context;
@@ -1723,14 +2040,15 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
       cookies = cookiesForTarget(credential, url);
     }
     try {
-      const { userId, actorId } = workspace(request, true), generation = store.userGeneration(userId);
+      const ctx = workspace(request, true);
+      const { userId, actorId } = ctx, generation = store.userGeneration(userId);
       const network = networkFor(asOptionalString(body.networkProfileId, 'networkProfileId', 200), userId);
       const frame = await browser.open({ url, cookies, waitMs, waitForSelector, signal: operationSignal(request), ...(network ? { network } : {}) });
       try {
         workspace(request, true);
         if (generation !== store.userGeneration(userId)) throw new AppError(401, 'error.accountDisabledSignIn');
       } catch (error) { await browser.close(frame.sessionId); throw error; }
-      browserOwners.set(frame.sessionId, { userId, actorId, touchedAt: Date.now() });
+      browserOwners.set(frame.sessionId, { userId, actorId, ...(ctx.token ? { tokenId: ctx.token.id } : {}), touchedAt: Date.now() });
       return frame;
     } catch (error) { if (error instanceof AppError) throw error; throw frameError(error, 'Open page'); }
   });
@@ -1858,7 +2176,13 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
   app.get('/feeds/:id/:token.atom', publicFeed('atom'));
   app.get('/feeds/:id/:token.json', publicFeed('json'));
 
-  registerBundleRoutes(app, store, () => currentConfig().publicOrigin, request => { resourceGuard(request); return workspace(request).userId; });
+  registerBundleRoutes(app, store, () => currentConfig().publicOrigin, request => { resourceGuard(request); return workspace(request).userId; }, {
+    canReadLinks,
+    bundleAllowed,
+    assertBundleAllowed,
+    assertBundleCreateAllowed,
+    assertFeedIdsAllowed,
+  });
 
   if (hasDist(config.distDir)) await app.register(fastifyStatic, { root: config.distDir, wildcard: false });
   app.setNotFoundHandler(async (request, reply) => {
@@ -1871,9 +2195,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
   const cleanup = setInterval(() => {
     for (const [id, owner] of browserOwners) if (Date.now() - owner.touchedAt > 10 * 60_000) browserOwners.delete(id);
     try { store.purgeExpiredSessions(); store.tokens.purgeExpired(); store.tokenLog.prune(); store.history.prune(); store.ruleHealth.prune(); store.translations.prune(); store.activity.prune(); store.compact(); } catch { console.error('Fetch log cleanup failed; it will retry automatically'); }
+    void checkTokenExpiryReminders().catch(() => {});
   }, 60 * 60_000);
   cleanup.unref();
-  app.addHook('onReady', async () => { jobs.recover(); notifier.start(); translations.start(); });
+  app.addHook('onReady', async () => { jobs.recover(); notifier.start(); translations.start(); void checkTokenExpiryReminders().catch(() => {}); });
   // Check jobs left running when the service stopped continue where they were.
   pubmedJobs.resume();
   if (options.startScheduler !== false) {

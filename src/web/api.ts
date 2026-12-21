@@ -3,10 +3,12 @@ import { getLocale, t, tKey } from './i18n';
 import { intlTag, type Locale, type Params } from '../shared/i18n';
 import type { RulePreview, RuleRedetectResult, SelectionRules } from '../shared/types';
 import type {
+  ApiTokenAuditEntry,
   ApiTokenCallFilter,
   ApiTokenCallPage,
   ApiTokenScope,
   ApiTokenSummary,
+  TokenPolicy,
   UserSummary,
   BundleInput,
   BundlePayload,
@@ -174,13 +176,19 @@ export const api = {
   tokens: {
     /** `userId`: an administrator reading another account's tokens (read-only). */
     list: (userId?: string) => request<ApiTokenSummary[]>('/api/tokens', userId ? { headers: { 'X-FeedLantern-User': userId } } : {}),
+    audit: (userId?: string) => request<{ items: ApiTokenAuditEntry[] }>('/api/tokens/audit', userId ? { headers: { 'X-FeedLantern-User': userId } } : {}),
     calls: (id: string, options: { status?: ApiTokenCallFilter; cursor?: string; userId?: string } = {}) => {
       const query = new URLSearchParams();
       if (options.status) query.set('status', options.status);
       if (options.cursor) query.set('cursor', options.cursor);
       return request<ApiTokenCallPage>(`/api/tokens/${encodeURIComponent(id)}/logs?${query}`, options.userId ? { headers: { 'X-FeedLantern-User': options.userId } } : {});
     },
-    create: (body: { name: string; scope: ApiTokenScope; expiresInDays: number | null }) => request<{ token: ApiTokenSummary; secret: string }>('/api/tokens', { method: 'POST', body }),
+    create: (body: { name: string; scope: ApiTokenScope; expiresInDays: number | null; description?: string; policy?: TokenPolicy | null; remindDays?: number | null }) =>
+      request<{ token: ApiTokenSummary; secret: string }>('/api/tokens', { method: 'POST', body }),
+    update: (id: string, body: { name?: string; description?: string; enabled?: boolean; expiresInDays?: number | null; policy?: TokenPolicy | null; remindDays?: number | null }) =>
+      request<ApiTokenSummary>(`/api/tokens/${encodeURIComponent(id)}`, { method: 'PATCH', body }),
+    rotate: (id: string, graceSeconds: 0 | 3600 | 86400 = 0) =>
+      request<{ token: ApiTokenSummary; secret: string }>(`/api/tokens/${encodeURIComponent(id)}/rotate`, { method: 'POST', body: { graceSeconds } }),
     revoke: (id: string) => request<{ ok: boolean }>(`/api/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   },
   backups: {

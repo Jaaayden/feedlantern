@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { errorCodeForStatus, type ApiErrorCode, type ApiTokenScope, type AuthState } from '../shared/types.js';
+import { errorCodeForStatus, type ApiErrorCode, type ApiTokenScope, type AuthState, type Capability, type TokenPolicy } from '../shared/types.js';
+import { effectiveCapabilities } from '../shared/token-policy.js';
 import type { ServerConfig } from './config.js';
 import { Store, verifyPassword } from './store.js';
 import { instanceLocale, LocalizedError, textOf, type LocalizedText, type SimpleErrorKey } from './i18n.js';
@@ -17,6 +18,8 @@ export const specificErrorCode = (key: MessageKey): ApiErrorCode | undefined => 
 
 export const SESSION_COOKIE = 'feedlantern_session';
 
+export interface AppErrorExtra { requiredPermission?: Capability }
+
 /**
  * An error returned to the API client: `code` is stable, and the message is
  * translated into the reader's language when the response is sent.
@@ -25,15 +28,17 @@ export class AppError extends LocalizedError {
   readonly statusCode: number;
   /** Stable, documented reason for scripts, the CLI and MCP (see `API_ERROR_CODES`). */
   readonly code: ApiErrorCode;
+  readonly extra?: AppErrorExtra;
   /**
    * `code` defaults to the reason implied by the message (for example
    * `token_read_only`), else to the category of the HTTP status.
    */
-  constructor(statusCode: number, text: LocalizedText | SimpleErrorKey, code?: ApiErrorCode) {
+  constructor(statusCode: number, text: LocalizedText | SimpleErrorKey, code?: ApiErrorCode, extra?: AppErrorExtra) {
     super(textOf(text));
     this.name = 'AppError';
     this.statusCode = statusCode;
     this.code = code ?? specificErrorCode(this.text.key) ?? errorCodeForStatus(statusCode);
+    this.extra = extra;
   }
 }
 
@@ -91,7 +96,7 @@ export interface AuthContext {
   username: string;
   expiresAt: number;
   /** Present when the request was authenticated with a personal access token. */
-  token?: { id: string; scope: ApiTokenScope };
+  token?: { id: string; scope: ApiTokenScope; policy: TokenPolicy | null };
 }
 
 /**
@@ -112,7 +117,7 @@ export function sessionFromRequest(request: FastifyRequest, store: Store, config
   const bearer = bearerToken(request);
   if (bearer !== undefined) {
     const owner = store.tokens.find(bearer);
-    return owner ? { userId: owner.userId, role: owner.role, sessionId: '', username: owner.username, expiresAt: owner.expiresAt ? Date.parse(owner.expiresAt) : Number.MAX_SAFE_INTEGER, token: { id: owner.tokenId, scope: owner.scope } } : null;
+    return owner ? { userId: owner.userId, role: owner.role, sessionId: '', username: owner.username, expiresAt: owner.expiresAt ? Date.parse(owner.expiresAt) : Number.MAX_SAFE_INTEGER, token: { id: owner.tokenId, scope: owner.scope, policy: owner.policy } } : null;
   }
   const raw = request.cookies?.[config.cookieName] ?? request.cookies?.[SESSION_COOKIE];
   const session = store.findSession(raw, config.sessionTtlMs);
@@ -129,7 +134,7 @@ export function requireCsrf(request: FastifyRequest, store: Store, context: Auth
   // A cross-site page cannot attach a bearer token, so token requests need no CSRF token,
   // but a write still needs a write token.
   if (context.token) {
-    if (context.token.scope !== 'write') throw new AppError(403, 'error.readOnlyToken');
+    if (context.token.policy === null && context.token.scope !== 'write') throw new AppError(403, 'error.readOnlyToken');
     return;
   }
   const csrf = request.headers['x-csrf-token'];
@@ -160,7 +165,7 @@ export function authState(store: Store, config: ServerConfig, context: AuthConte
   return {
     setupRequired: !store.hasAdmin(),
     authenticated: Boolean(context),
-    ...(context ? { userId: context.userId, role: context.role, username: context.username, csrfToken, locale: store.userLocale(context.userId), ...(context.token ? { tokenScope: context.token.scope } : {}) } : {}),
+    ...(context ? { userId: context.userId, role: context.role, username: context.username, csrfToken, locale: store.userLocale(context.userId), ...(context.token ? { tokenScope: context.token.scope, tokenCapabilities: effectiveCapabilities(context.role, context.token.scope, context.token.policy) } : {}) } : {}),
     version: config.version,
     defaultLocale: instanceLocale(),
   };

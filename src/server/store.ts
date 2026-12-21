@@ -8,7 +8,7 @@ import { normalizeLink } from './links.js';
 import { RuleHealth } from './rule-health.js';
 import { BUNDLE_SCHEMA, BUNDLE_SETTINGS_COLUMNS, BundleStore } from './bundle-store.js';
 import { BUNDLE_SEEN_BACKUP_ROWS, BUNDLE_SEEN_SCHEMA } from './bundle-guids.js';
-import { ApiTokens } from './api-tokens.js';
+import { ApiTokens, API_TOKEN_AUDIT_SCHEMA, API_TOKEN_POLICY_COLUMNS } from './api-tokens.js';
 import { ApiTokenLog, API_TOKEN_LOG_SCHEMA } from './api-token-log.js';
 import { ActivityStats, ACTIVITY_SCHEMA } from './activity-stats.js';
 import { feedNeedsAttention } from '../shared/rule-health.js';
@@ -199,6 +199,7 @@ export class Store {
   readonly setupTokenPath: string;
   private readonly db: DatabaseSync;
   private readonly userControllers = new Map<string, AbortController>();
+  private readonly tokenControllers = new Map<string, AbortController>();
   private readonly masterKey: Buffer;
 
   constructor(config: Pick<ServerConfig, 'dataDir'> | string) {
@@ -458,6 +459,17 @@ export class Store {
       const current = Number((this.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
       this.db.exec(`BEGIN; ${BUNDLE_SEEN_SCHEMA} PRAGMA user_version=${Math.max(25, current)}; COMMIT;`);
     }
+    // 26: fine-grained API token policies, lifecycle columns, rotation grace window and redacted audit log.
+    const tokenColumns = new Set(this.db.prepare('PRAGMA table_info(api_tokens)').all().map(column => String(column.name)));
+    const missingTokenColumns = API_TOKEN_POLICY_COLUMNS.filter(column => !tokenColumns.has(column.name));
+    const hasAuditTable = !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='api_token_audit'").get();
+    if (missingTokenColumns.length || !hasAuditTable) {
+      const current = Number((this.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
+      this.db.exec(`BEGIN;
+        ${missingTokenColumns.map(column => `ALTER TABLE api_tokens ADD COLUMN ${column.ddl};`).join('\n')}
+        ${API_TOKEN_AUDIT_SCHEMA}
+        PRAGMA user_version=${Math.max(26, current)}; COMMIT;`);
+    }
     this.activity = new ActivityStats(this.db);
     this.migrateBark();
     this.ensureSetupToken();
@@ -489,8 +501,26 @@ export class Store {
 
   close(): void {
     for (const controller of this.userControllers.values()) controller.abort();
+    for (const controller of this.tokenControllers.values()) controller.abort();
     this.tokenLog.close();
     this.db.close();
+  }
+
+  tokenSignal(tokenId: string): AbortSignal {
+    let controller = this.tokenControllers.get(tokenId);
+    if (!controller || controller.signal.aborted) {
+      controller = new AbortController();
+      this.tokenControllers.set(tokenId, controller);
+    }
+    return controller.signal;
+  }
+
+  abortToken(tokenId: string): void {
+    const controller = this.tokenControllers.get(tokenId);
+    if (controller) {
+      controller.abort();
+      this.tokenControllers.delete(tokenId);
+    }
   }
 
   hasAdmin(): boolean {
@@ -1050,9 +1080,11 @@ export class Store {
     const previousServer = this.getSettings().server;
     for (const controller of this.userControllers.values()) controller.abort();
     this.userControllers.clear();
+    for (const controller of this.tokenControllers.values()) controller.abort();
+    this.tokenControllers.clear();
     this.transaction(() => {
-      // Like sessions, access tokens are not part of a backup; a restore revokes them all.
-      for (const table of ['pubmed_check_jobs', 'pubmed_checks', 'ncbi_key_tests', 'sessions', 'api_token_logs', 'api_tokens', 'import_jobs', 'bundle_seen', 'bundle_feeds', 'bundles', 'translations', 'rss_sources', 'translation_cache', 'feed_items', 'feeds', 'credentials', 'network_profiles', 'user_notifications', 'users', 'settings']) this.db.exec(`DELETE FROM ${table}`);
+      // Like sessions, access tokens and their audit logs are not part of a backup; a restore revokes them all.
+      for (const table of ['pubmed_check_jobs', 'pubmed_checks', 'ncbi_key_tests', 'sessions', 'api_token_audit', 'api_token_logs', 'api_tokens', 'import_jobs', 'bundle_seen', 'bundle_feeds', 'bundles', 'translations', 'rss_sources', 'translation_cache', 'feed_items', 'feeds', 'credentials', 'network_profiles', 'user_notifications', 'users', 'settings']) this.db.exec(`DELETE FROM ${table}`);
       for (const table of ['users', 'user_notifications', 'credentials', 'network_profiles', 'feeds', 'feed_items', 'settings', 'rss_sources', 'translations', 'translation_cache', 'bundles', 'bundle_feeds', 'bundle_seen'] as const) {
         for (const value of tables[table] ?? []) {
           const row: Record<string, string | number | null> = { ...value };
@@ -1131,9 +1163,13 @@ export class Store {
   /** Alert policy and enabled, complete channels of a feed's owner. */
   notificationTarget(feedId: string): NotificationTarget {
     const owner = this.feedOwner(feedId);
-    const { bark, channels } = owner ? this.getNotifications(owner) : { bark: structuredClone(defaultApplicationSettings.bark), channels: structuredClone(defaultNotificationChannels) };
+    return owner ? this.userNotificationTarget(owner) : { policy: (({ enabled: _e, url: _u, ...p }) => p)(structuredClone(defaultApplicationSettings.bark)), configs: {}, locale: this.ownerLocale(undefined) };
+  }
+
+  userNotificationTarget(userId: string): NotificationTarget {
+    const { bark, channels } = this.getNotifications(userId);
     const { enabled: _enabled, url: _url, ...policy } = bark;
-    return { policy, configs: activeChannels(bark, channels), locale: this.ownerLocale(owner) };
+    return { policy, configs: activeChannels(bark, channels), locale: this.ownerLocale(userId) };
   }
 
   /** The language a user chose, or null to follow their browser. */

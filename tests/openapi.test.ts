@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createApp, registeredRoutes, Store, type BrowserServiceLike } from '../src/server/app.js';
-import { SESSION_ONLY_ROUTES } from '../src/server/api-tokens.js';
+import { SESSION_ONLY_ROUTES, TOKEN_SELF_ROUTES, routeCapability } from '../src/server/api-tokens.js';
 import { documentedRoutes } from '../src/server/openapi.js';
 
 const browser = { open: async () => { throw Error('unused'); }, snapshot: async () => { throw Error('unused'); }, scroll: async () => { throw Error('unused'); }, click: async () => { throw Error('unused'); }, pick: async () => { throw Error('unused'); }, extract: async () => [], scrape: async () => [], close: async () => {}, dispose: async () => {} } as unknown as BrowserServiceLike;
@@ -40,6 +40,7 @@ test('GET /api/openapi.json 公开提供合法的 OpenAPI 3.1 文档', async () 
     const refs = JSON.stringify(doc).matchAll(/"#\/components\/schemas\/([A-Za-z]+)"/g);
     for (const [, name] of refs) assert.ok(doc.components.schemas[name], `缺少 schema ${name}`);
     const sessionOnly = new Set(SESSION_ONLY_ROUTES.map(r => r.replace(/:([A-Za-z]+)/g, '{$1}')));
+    const tokenSelf = new Set(TOKEN_SELF_ROUTES.map(r => r.replace(/:([A-Za-z]+)/g, '{$1}')));
     for (const [path, methods] of Object.entries(doc.paths)) {
       const names = [...path.matchAll(/\{([A-Za-z]+)\}/g)].map(([, name]) => name);
       for (const [method, op] of Object.entries(methods)) {
@@ -48,17 +49,29 @@ test('GET /api/openapi.json 公开提供合法的 OpenAPI 3.1 文档', async () 
         const params = (op.parameters as Array<{ in?: string; name?: string }> | undefined) ?? [];
         assert.deepEqual(params.filter(p => p.in === 'path').map(p => p.name), names, `${method} ${path} 的路径参数`);
         const access = op['x-feedlantern-access'], token = op['x-feedlantern-token'];
-        if (sessionOnly.has(`${method.toUpperCase()} ${path}`)) {
+        const upperKey = `${method.toUpperCase()} ${path}`;
+        const fastifyPath = path.replace(/\{([A-Za-z]+)\}/g, ':$1');
+        if (sessionOnly.has(upperKey)) {
           assert.equal(token, 'forbidden', `${method} ${path}`);
           assert.ok(access === 'session' || access === 'public', `${method} ${path}`);
+        } else if (tokenSelf.has(upperKey)) {
+          assert.equal(access, 'token', `${method} ${path}`);
+          assert.deepEqual(op.security, [{ bearerAuth: [] }], `${method} ${path} 应仅允许 bearerAuth`);
         } else {
           assert.equal(token, method === 'get' ? 'read' : 'write', `${method} ${path}`);
-          if (access !== 'public') assert.equal(access, token, `${method} ${path}`);
+          if (access !== 'public') {
+            assert.equal(access, token, `${method} ${path}`);
+            const cap = routeCapability(method.toUpperCase(), fastifyPath);
+            assert.ok(cap, `${method} ${path} 缺少能力声明`);
+            assert.equal(op['x-feedlantern-capability'], cap, `${method} ${path} capability 不一致`);
+          }
         }
       }
     }
     assert.equal(doc.paths['/api/feeds'].get['x-feedlantern-access'], 'read');
     assert.equal(doc.paths['/api/tokens'].post['x-feedlantern-access'], 'session');
+    assert.deepEqual(doc.paths['/api/tokens/current'].get.security, [{ bearerAuth: [] }]);
+    assert.deepEqual(doc.paths['/api/tokens/current/logs'].get.security, [{ bearerAuth: [] }]);
     assert.deepEqual(doc.paths['/api/openapi.json'].get.security, []);
   } finally { await app.close(); store.close(); rmSync(dir, { recursive: true, force: true }); }
 });

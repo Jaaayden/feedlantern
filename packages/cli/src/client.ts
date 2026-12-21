@@ -140,10 +140,11 @@ export class FeedLanternClient {
     let payload: unknown;
     try { payload = text ? JSON.parse(text) : null; } catch { payload = undefined; }
     if (!response.ok) {
-      const body = payload && typeof payload === 'object' ? payload as { error?: unknown; code?: unknown } : {};
+      const body = payload && typeof payload === 'object' ? payload as { error?: unknown; code?: unknown; requiredPermission?: unknown } : {};
       const code = typeof body.code === 'string' ? body.code as ApiErrorCode : response.status >= 300 && response.status < 400 ? 'bad_response' : errorCodeForStatus(response.status);
       const message = typeof body.error === 'string' ? body.error : t('errors.httpStatus', { status: response.status });
-      throw new FeedLanternError({ code, status: response.status, message, method, path });
+      const requiredPermission = typeof body.requiredPermission === 'string' ? body.requiredPermission : undefined;
+      throw new FeedLanternError({ code, status: response.status, message, method, path, ...(requiredPermission ? { requiredPermission } : {}) });
     }
     if (payload === undefined) throw new FeedLanternError({ code: 'bad_response', status: response.status, method, path, message: t('errors.notJson', { url: this.url }) });
     return payload as T;

@@ -108,7 +108,7 @@ export function channelsSummary(bark: { enabled: boolean; url: string }, channel
  * Senders
  * ------------------------------------------------------------------ */
 
-export type NotificationEvent = 'fetch.failed' | 'translation.failed' | 'rules.warning' | 'test';
+export type NotificationEvent = 'fetch.failed' | 'translation.failed' | 'rules.warning' | 'token.expiring' | 'test';
 export interface NotificationMessage {
   event: NotificationEvent; title: string; body: string;
   feedId: string | null; feedName: string | null; error: string | null; time: string; panelUrl: string;
@@ -158,7 +158,7 @@ export const defaultSenders: NotificationSenders = {
 };
 
 const alertTitles = {
-  test: 'notify.title.test', 'translation.failed': 'notify.title.translationFailed', 'rules.warning': 'notify.title.rulesWarning', 'fetch.failed': 'notify.title.fetchFailed',
+  test: 'notify.title.test', 'translation.failed': 'notify.title.translationFailed', 'rules.warning': 'notify.title.rulesWarning', 'fetch.failed': 'notify.title.fetchFailed', 'token.expiring': 'notify.title.tokenExpiring',
 } as const satisfies Record<NotificationEvent, MessageKey>;
 
 /** The title in the current language (the owner's, inside the worker). */

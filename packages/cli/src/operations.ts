@@ -17,8 +17,10 @@ export function dryRunResult(client: FeedLanternClient): { dryRun: true; request
   return { dryRun: true, requests: client.planned };
 }
 
-const feedUrls = (payload: FeedPayload) => ({ rss: payload.feedUrl, atom: feedFormatUrl(payload.feedUrl, 'atom'), json: feedFormatUrl(payload.feedUrl, 'json') });
-const withUrls = (payload: FeedPayload) => payload && ({ ...payload, feedUrls: feedUrls(payload) });
+const feedUrls = (payload: FeedPayload) => payload?.feedUrl
+  ? { rss: payload.feedUrl, atom: feedFormatUrl(payload.feedUrl, 'atom'), json: feedFormatUrl(payload.feedUrl, 'json') }
+  : null;
+const withUrls = (payload: FeedPayload) => payload && ({ ...payload, feedUrl: payload.feedUrl ?? null, feedUrls: feedUrls(payload) });
 
 // Meta
 
@@ -85,7 +87,7 @@ export async function getFeed(client: FeedLanternClient, id: string) {
   const detail = await client.getFeed(id);
   const outputCounts: Partial<Record<ItemOutputStatus, number>> = {};
   for (const status of Object.values(detail.outputStatus ?? {})) outputCounts[status] = (outputCounts[status] ?? 0) + 1;
-  return { feed: detail.feed, feedUrl: detail.feedUrl, feedUrls: feedUrls(detail), storedItems: detail.items.length, outputCounts };
+  return { feed: detail.feed, feedUrl: detail.feedUrl ?? null, feedUrls: feedUrls(detail), storedItems: detail.items.length, outputCounts };
 }
 
 export async function feedItems(client: FeedLanternClient, id: string, options: { limit?: number; status?: ItemOutputStatus } = {}) {
@@ -155,7 +157,7 @@ export async function deleteFeed(client: FeedLanternClient, id: string) {
 /** Pauses or resumes; does nothing (and says so) when the feed is already in that state. Resuming refetches. */
 export async function setFeedEnabled(client: FeedLanternClient, id: string, enabled: boolean) {
   const detail = await client.getFeed(id);
-  if (detail.feed.enabled === enabled) return { changed: false, feed: detail.feed, feedUrl: detail.feedUrl, feedUrls: feedUrls(detail) };
+  if (detail.feed.enabled === enabled) return { changed: false, feed: detail.feed, feedUrl: detail.feedUrl ?? null, feedUrls: feedUrls(detail) };
   const payload = await client.toggleFeed(id);
   return client.dryRun ? dryRunResult(client) : { changed: true, ...withUrls(payload) };
 }

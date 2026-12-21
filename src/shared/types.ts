@@ -1,4 +1,6 @@
 import type { Locale, Translator } from './i18n.js';
+import type { Capability, TokenPolicy, TokenPresetId } from './token-policy.js';
+export type { Capability, TokenPolicy, TokenPresetId } from './token-policy.js';
 export type FieldName = 'title' | 'link' | 'description' | 'image' | 'date';
 export type RuleOrigins = Partial<Record<'item' | FieldName, 'auto' | 'manual'>>;
 export interface SelectionRules {
@@ -342,10 +344,24 @@ export interface DetectionCandidate {
 export interface DetectionResult { candidates: DetectionCandidate[]; recommendedId: string | null; warnings: string[] }
 /** GET /api/translation/providers: what any signed-in user may choose for a feed. */
 export interface TranslationProvidersInfo { defaultProvider: TranslationProviderId; providers: Array<{ id: TranslationProviderId; label: string; configured: boolean }> }
-export interface AuthState { /** The account's chosen interface language; null follows the browser. */ locale?: Locale | null; /** The instance's fallback language (DEFAULT_LOCALE). */ defaultLocale?: Locale; userId?: string; role?: "admin" | "user"; setupRequired: boolean; authenticated: boolean; username?: string; csrfToken?: string; version: string; /** Set when the request was authenticated with a personal access token. */ tokenScope?: ApiTokenScope }
+export interface AuthState { /** The account's chosen interface language; null follows the browser. */ locale?: Locale | null; /** The instance's fallback language (DEFAULT_LOCALE). */ defaultLocale?: Locale; userId?: string; role?: "admin" | "user"; setupRequired: boolean; authenticated: boolean; username?: string; csrfToken?: string; version: string; /** Set when the request was authenticated with a personal access token. */ tokenScope?: ApiTokenScope; /** Effective capabilities of the presenting access token. */ tokenCapabilities?: Capability[] }
 export type ApiTokenScope = 'read' | 'write';
-/** A personal access token as listed to its owner; the secret itself is only returned on creation. */
-export interface ApiTokenSummary { id: string; name: string; scope: ApiTokenScope; prefix: string; createdAt: string; expiresAt: string | null; lastUsedAt: string | null; /** Calls and failed calls (status >= 400) recorded in the last 24 hours. */ usage24h?: { calls: number; failures: number } }
+/** A personal access token as listed to its owner; the secret itself is only returned on creation or rotation. */
+export interface ApiTokenSummary {
+  id: string; name: string; scope: ApiTokenScope; prefix: string;
+  createdAt: string; expiresAt: string | null; lastUsedAt: string | null;
+  description?: string; enabled?: boolean; policy?: TokenPolicy | null;
+  effectiveCapabilities?: Capability[]; remindDays?: number | null;
+  rotatingUntil?: string | null; lastIp?: string | null; requestCount?: number;
+  /** Calls and failed calls (status >= 400) recorded in the last 24 hours. */
+  usage24h?: { calls: number; failures: number };
+}
+export type ApiTokenAuditAction = 'created' | 'updated' | 'disabled' | 'enabled' | 'rotated' | 'revoked' | 'expiry_reminded';
+/** Redacted token authorization change record (kept even after revocation). */
+export interface ApiTokenAuditEntry {
+  id: number; at: string; tokenId: string; tokenName: string; tokenPrefix: string;
+  action: ApiTokenAuditAction; summary: string;
+}
 /** Filter for a token's call log: success (< 400), denied (401, 403, 429) or error (any other status >= 400). */
 export type ApiTokenCallFilter = 'success' | 'denied' | 'error';
 /** One API call made with a personal access token. The secret and query strings are never stored. */
@@ -361,13 +377,13 @@ export interface ApiTokenCall {
  * should branch on `code`; `error` is a message for people and may be translated.
  */
 export type ApiErrorCode =
-  | 'validation' | 'unauthorized' | 'forbidden' | 'token_read_only' | 'token_not_allowed' | 'not_found' | 'conflict'
+  | 'validation' | 'unauthorized' | 'forbidden' | 'token_read_only' | 'token_not_allowed' | 'permission_denied' | 'scope_denied' | 'not_found' | 'conflict'
   | 'too_large' | 'rate_limited' | 'server_error' | 'upstream_error' | 'unavailable'
   /** The source answered with a web page (often a bot check) or an unusual status instead of RSS/Atom. */
   | 'source_not_feed'
   /** A PubMed query that cannot be sent (unbalanced quotes or parentheses, a dangling operator, too long). */
   | 'pubmed_query_invalid';
-export const API_ERROR_CODES: readonly ApiErrorCode[] = ['validation', 'unauthorized', 'forbidden', 'token_read_only', 'token_not_allowed', 'not_found', 'conflict', 'too_large', 'rate_limited', 'server_error', 'upstream_error', 'unavailable', 'source_not_feed', 'pubmed_query_invalid'];
+export const API_ERROR_CODES: readonly ApiErrorCode[] = ['validation', 'unauthorized', 'forbidden', 'token_read_only', 'token_not_allowed', 'permission_denied', 'scope_denied', 'not_found', 'conflict', 'too_large', 'rate_limited', 'server_error', 'upstream_error', 'unavailable', 'source_not_feed', 'pubmed_query_invalid'];
 /** The code an error with this HTTP status gets unless the server names a more specific one. */
 export function errorCodeForStatus(status: number): ApiErrorCode {
   if (status === 401) return 'unauthorized';
@@ -481,7 +497,7 @@ export interface ImportEntry {
   state: 'queued' | 'running' | 'created' | 'existing' | 'review' | 'failed' | 'canceled';
   feedId?: string; error?: string; title?: string; detection?: DetectionResult;
 }
-export interface ImportJob { actorId?: string; ownerId?: string; id: string; createdAt: string; entries: ImportEntry[] }
+export interface ImportJob { actorId?: string; ownerId?: string; tokenId?: string; id: string; createdAt: string; entries: ImportEntry[] }
 
 /** The `.xml` address the API returns, switched to another output format. */
 export function feedFormatUrl(rssUrl: string, format: FeedFormat): string {

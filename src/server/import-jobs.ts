@@ -26,7 +26,9 @@ export class ImportJobs {
     private scrape: (input: FeedInput, signal?: AbortSignal) => Promise<import('../shared/types.js').ExtractedItem[]>,
     private describeError: (error: unknown) => string = () => tl('error.detectFailed'),
     private concurrency = 1,
-    private loadRss?: (entry: ImportEntry, signal?: AbortSignal) => Promise<SourceResult>, private wakeTranslation?: () => void) {}
+    private loadRss?: (entry: ImportEntry, signal?: AbortSignal) => Promise<SourceResult>, private wakeTranslation?: () => void,
+    private tokenCheck?: (tokenId: string, ownerId: string) => boolean,
+    private tokenSignal?: (tokenId: string) => AbortSignal) {}
 
   recover() {
     this.stopped = false;
@@ -39,9 +41,9 @@ export class ImportJobs {
   }
   stop() { this.stopped = true; }
   setConcurrency(value: number) { this.concurrency = value; }
-  create(entries: Array<Pick<ImportEntry, 'url' | 'credentialId' | 'networkProfileId' | 'intervalMinutes' | 'sourceType' | 'translationMode' | 'targetLanguage' | 'translationProvider'>>, ownerId = 'admin', actorId = ownerId): ImportJob {
+  create(entries: Array<Pick<ImportEntry, 'url' | 'credentialId' | 'networkProfileId' | 'intervalMinutes' | 'sourceType' | 'translationMode' | 'targetLanguage' | 'translationProvider'>>, ownerId = 'admin', actorId = ownerId, tokenId?: string): ImportJob {
     if (this.store.listImportJobs().filter(j => j.entries.some(e => ['queued', 'running'].includes(e.state))).length >= 10) throw new AppError(429, 'error.importBusy');
-    const job: ImportJob = { actorId, ownerId, id: randomUUID(), createdAt: new Date().toISOString(), entries: [] };
+    const job: ImportJob = { actorId, ownerId, ...(tokenId ? { tokenId } : {}), id: randomUUID(), createdAt: new Date().toISOString(), entries: [] };
     const seen = new Set<string>();
     for (const input of entries) {
       const url = normalizeSource(input.url);
@@ -57,9 +59,13 @@ export class ImportJobs {
     if (!job) throw new AppError(404, 'error.importJobNotFound');
     return job;
   }
-  update(id: string, action: 'cancel' | 'retry', entryId?: string, actorId?: string) {
+  update(id: string, action: 'cancel' | 'retry', entryId?: string, actorId?: string, tokenId?: string) {
     const job = this.get(id);
-    if (action === 'retry' && actorId) job.actorId = actorId;
+    if (action === 'retry') {
+      if (actorId) job.actorId = actorId;
+      if (tokenId !== undefined) job.tokenId = tokenId;
+      else delete job.tokenId;
+    }
     for (const entry of job.entries) {
       if (entryId && entry.id !== entryId) continue;
       if (action === 'cancel' && entry.state === 'queued') entry.state = 'canceled';
@@ -125,10 +131,14 @@ export class ImportJobs {
   }
   private authorized(job: ImportJob): boolean {
     const ownerId = job.ownerId ?? 'admin', actorId = job.actorId ?? ownerId;
-    return this.store.isUserActive(ownerId) && this.store.isUserActive(actorId) && (ownerId === actorId || this.store.getUser(actorId)?.role === 'admin');
+    if (!(this.store.isUserActive(ownerId) && this.store.isUserActive(actorId) && (ownerId === actorId || this.store.getUser(actorId)?.role === 'admin'))) return false;
+    if (job.tokenId && this.tokenCheck && !this.tokenCheck(job.tokenId, ownerId)) return false;
+    return true;
   }
   private signal(job: ImportJob): AbortSignal {
-    return AbortSignal.any([this.store.userSignal(job.ownerId), this.store.userSignal(job.actorId ?? job.ownerId)]);
+    const signals = [this.store.userSignal(job.ownerId), this.store.userSignal(job.actorId ?? job.ownerId)];
+    if (job.tokenId && this.tokenSignal) signals.push(this.tokenSignal(job.tokenId));
+    return AbortSignal.any(signals);
   }
   private requeue(id: string, entryId: string) {
     const job = this.store.listImportJobs().find(j => j.id === id);

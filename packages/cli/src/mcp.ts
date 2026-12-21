@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { CallToolResult, ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
+import type { Capability } from '../../../src/shared/token-policy.js';
 import type { ImportJobInput } from './client.js';
 import { FeedLanternClient } from './client.js';
 import type { McpLaunch } from './cli.js';
@@ -77,6 +78,8 @@ interface ToolDef {
   name: string;
   /** Token scope the tool needs; `read` tools are the only ones served with `--read-only`. */
   scope: 'read' | 'write';
+  /** Fine-grained capabilities required for this tool (empty = always visible). */
+  capabilities?: readonly Capability[];
   annotations: ToolAnnotations;
   input: z.ZodRawShape;
   /** Destructive: refused unless `confirm: true` (or `dryRun: true`). */
@@ -90,27 +93,27 @@ const tools: ToolDef[] = [
   { name: 'whoami', scope: 'read', annotations: read, input: {}, run: client => ops.whoami(client) },
   { name: 'health', scope: 'read', annotations: read, input: {}, run: client => ops.health(client) },
   {
-    name: 'feeds_list', scope: 'read', annotations: read, input: { status: z.enum(['active', 'paused', 'failing', 'warning']).optional().describe(d('feedStatus')) },
+    name: 'feeds_list', scope: 'read', capabilities: ['feeds:read'], annotations: read, input: { status: z.enum(['active', 'paused', 'failing', 'warning']).optional().describe(d('feedStatus')) },
     run: (client, args) => ops.listFeeds(client, args.status as ops.FeedListFilter | undefined),
   },
-  { name: 'feed_get', scope: 'read', annotations: read, input: { id }, run: (client, args) => ops.getFeed(client, s(args.id)) },
+  { name: 'feed_get', scope: 'read', capabilities: ['feeds:read'], annotations: read, input: { id }, run: (client, args) => ops.getFeed(client, s(args.id)) },
   {
-    name: 'feed_items', scope: 'read', annotations: read,
+    name: 'feed_items', scope: 'read', capabilities: ['feeds:read'], annotations: read,
     input: { id, limit: z.number().int().min(1).max(1000).optional().describe(d('limit')), status: z.enum(['published', 'untranslated', 'excluded', 'not-included', 'over-limit']).optional().describe(d('outputStatus')) },
     run: (client, args) => ops.feedItems(client, s(args.id), { limit: args.limit as number | undefined, status: args.status as never }),
   },
   {
-    name: 'feed_logs', scope: 'read', annotations: read,
+    name: 'feed_logs', scope: 'read', capabilities: ['feeds:logs'], annotations: read,
     input: { id, status: z.enum(['running', 'success', 'failure', 'interrupted']).optional(), limit: z.number().int().min(1).max(100).optional(), cursor: z.string().optional().describe(d('cursor')) },
     run: (client, args) => ops.feedLogs(client, s(args.id), { status: args.status as never, limit: args.limit as number | undefined, cursor: args.cursor as string | undefined }),
   },
   {
-    name: 'detect_feed', scope: 'write', annotations: fetches,
+    name: 'detect_feed', scope: 'write', capabilities: ['browser:run'], annotations: fetches,
     input: { url: z.string().url().describe(d('pageUrl')), samples: z.number().int().min(0).max(50).optional().describe(d('samples')), ...page },
     run: (client, args) => { const { url, ...rest } = args; return ops.detect(client, s(url), rest as never); },
   },
   {
-    name: 'preview_rules', scope: 'write', annotations: fetches,
+    name: 'preview_rules', scope: 'write', capabilities: ['preview:run'], annotations: fetches,
     input: {
       url: z.string().url().optional().describe(d('previewUrl')), feedId: z.string().optional().describe(d('previewFeed')),
       rules: partialRules, pagination: pagination.optional(), limit: z.number().int().min(1).max(1000).optional().describe(d('limit')), ...page,
@@ -123,37 +126,37 @@ const tools: ToolDef[] = [
     },
   },
   {
-    name: 'rss_preview', scope: 'write', annotations: fetches, input: { url: z.string().url().describe(d('rssUrl')), networkProfileId: page.networkProfileId },
+    name: 'rss_preview', scope: 'write', capabilities: ['preview:run'], annotations: fetches, input: { url: z.string().url().describe(d('rssUrl')), networkProfileId: page.networkProfileId },
     run: (client, args) => ops.rssPreview(client, s(args.url), args.networkProfileId as string | undefined),
   },
   {
-    name: 'pubmed_preview', scope: 'write', annotations: fetches, input: { ...pubmedConditions, networkProfileId: page.networkProfileId },
+    name: 'pubmed_preview', scope: 'write', capabilities: ['preview:run'], annotations: fetches, input: { ...pubmedConditions, networkProfileId: page.networkProfileId },
     run: (client, args) => { const { networkProfileId, ...search } = args; return ops.pubmedPreview(client, search as ops.PubmedSearchInput, networkProfileId as string | undefined); },
   },
   {
-    name: 'pubmed_convert_check', scope: 'write', annotations: fetches,
+    name: 'pubmed_convert_check', scope: 'write', capabilities: ['jobs:write'], annotations: fetches,
     input: { feedIds: z.array(z.string().min(1)).max(1000).optional().describe(d('pubmedCheckIds')), recheck: z.boolean().optional().describe(d('pubmedRecheck')), waitSeconds: z.number().int().min(0).max(300).optional().describe(d('pubmedWait')) },
     run: (client, args) => ops.pubmedChecks(client, { feedIds: args.feedIds as string[] | undefined, recheck: args.recheck as boolean | undefined, waitMs: ((args.waitSeconds as number | undefined) ?? 0) * 1000 }),
   },
   {
-    name: 'pubmed_check_status', scope: 'read', annotations: read,
+    name: 'pubmed_check_status', scope: 'read', capabilities: ['jobs:read'], annotations: read,
     input: { jobId: z.string().optional().describe(d('pubmedJobId')), waitSeconds: z.number().int().min(0).max(300).optional().describe(d('pubmedWait')) },
     run: (client, args) => ops.pubmedCheckStatus(client, { jobId: args.jobId as string | undefined, waitMs: ((args.waitSeconds as number | undefined) ?? 0) * 1000 }),
   },
   {
-    name: 'pubmed_convert_verified', scope: 'write', annotations: idempotent,
+    name: 'pubmed_convert_verified', scope: 'write', capabilities: ['jobs:write', 'feeds:write'], annotations: idempotent,
     input: { jobId: z.string().min(1).describe(d('pubmedJobId')), feedIds: z.array(z.string().min(1)).optional().describe(d('pubmedConvertIds')), rename: z.boolean().optional().describe(d('pubmedRename')), confirm, dryRun },
     confirm: () => true,
     run: (client, args) => ops.pubmedConvertVerified(client, s(args.jobId), args.feedIds as string[] | undefined, args.rename === true),
   },
   {
-    name: 'pubmed_convert', scope: 'write', annotations: idempotent,
+    name: 'pubmed_convert', scope: 'write', capabilities: ['feeds:write'], annotations: idempotent,
     input: { id, query: z.string().min(1).max(4000).describe(d('pubmedConvertQuery')), limit: z.union([z.literal(10), z.literal(20), z.literal(50), z.literal(100)]).optional().describe(d('pubmedLimit')), rename: z.boolean().optional().describe(d('pubmedRename')), confirm, dryRun },
     confirm: () => true,
     run: async (client, args) => { const payload = await client.pubmedConvert(s(args.id), s(args.query), args.limit as number | undefined, args.rename === true); return client.dryRun ? ops.dryRunResult(client) : { converted: true, ...payload }; },
   },
   {
-    name: 'pubmed_create', scope: 'write', annotations: write,
+    name: 'pubmed_create', scope: 'write', capabilities: ['feeds:write'], annotations: write,
     input: {
       ...pubmedConditions, name: z.string().min(1).max(200).optional().describe(d('pubmedName')), limit: z.union([z.literal(10), z.literal(20), z.literal(50), z.literal(100)]).optional().describe(d('pubmedLimit')),
       intervalMinutes: z.number().int().min(5).max(1440).optional().describe(d('pubmedInterval')), translationMode, targetLanguage, translationProvider, networkProfileId: page.networkProfileId, dryRun,
@@ -161,7 +164,7 @@ const tools: ToolDef[] = [
     run: (client, args) => { const { dryRun: _dryRun, ...input } = args; return ops.createPubmedFeed(client, input as ops.PubmedFeedInput); },
   },
   {
-    name: 'feed_create', scope: 'write', annotations: write,
+    name: 'feed_create', scope: 'write', capabilities: ['feeds:write'], annotations: write,
     input: {
       url: z.string().url().describe(d('feedUrl')), name: z.string().min(1).max(200).optional().describe(d('feedName')),
       sourceType: z.enum(['website', 'rss']).optional().describe(d('sourceType')), rules: rules.optional(),
@@ -180,7 +183,7 @@ const tools: ToolDef[] = [
     },
   },
   {
-    name: 'feed_update', scope: 'write', annotations: write,
+    name: 'feed_update', scope: 'write', capabilities: ['feeds:write'], annotations: write,
     input: {
       id,
       changes: z.object({
@@ -195,12 +198,12 @@ const tools: ToolDef[] = [
     },
     run: (client, args) => ops.updateFeed(client, s(args.id), args.changes as ops.FeedChanges),
   },
-  { name: 'feed_delete', scope: 'write', annotations: destructive, input: { id, confirm, dryRun }, confirm: () => true, run: (client, args) => ops.deleteFeed(client, s(args.id)) },
-  { name: 'feed_pause', scope: 'write', annotations: idempotent, input: { id, dryRun }, run: (client, args) => ops.setFeedEnabled(client, s(args.id), false) },
-  { name: 'feed_resume', scope: 'write', annotations: idempotent, input: { id, dryRun }, run: (client, args) => ops.setFeedEnabled(client, s(args.id), true) },
-  { name: 'feed_refresh', scope: 'write', annotations: write, input: { id, dryRun }, run: (client, args) => ops.refreshFeed(client, s(args.id)) },
+  { name: 'feed_delete', scope: 'write', capabilities: ['feeds:delete'], annotations: destructive, input: { id, confirm, dryRun }, confirm: () => true, run: (client, args) => ops.deleteFeed(client, s(args.id)) },
+  { name: 'feed_pause', scope: 'write', capabilities: ['feeds:read', 'feeds:write'], annotations: idempotent, input: { id, dryRun }, run: (client, args) => ops.setFeedEnabled(client, s(args.id), false) },
+  { name: 'feed_resume', scope: 'write', capabilities: ['feeds:read', 'feeds:write'], annotations: idempotent, input: { id, dryRun }, run: (client, args) => ops.setFeedEnabled(client, s(args.id), true) },
+  { name: 'feed_refresh', scope: 'write', capabilities: ['feeds:refresh'], annotations: write, input: { id, dryRun }, run: (client, args) => ops.refreshFeed(client, s(args.id)) },
   {
-    name: 'feeds_bulk', scope: 'write', annotations: destructive,
+    name: 'feeds_bulk', scope: 'write', capabilities: ['feeds:bulk'], annotations: destructive,
     input: {
       action: z.enum(['copy', 'pause', 'resume', 'refresh', 'delete', 'settings']).describe(d('bulkAction')),
       ids: z.array(z.string().min(1)).min(1).max(200).describe(d('feedIds')),
@@ -213,26 +216,26 @@ const tools: ToolDef[] = [
     confirm: args => args.action === 'delete',
     run: (client, args) => ops.bulk(client, args.action as never, args.ids as string[], args.settings as never),
   },
-  { name: 'bundles_list', scope: 'read', annotations: read, input: {}, run: client => ops.listBundles(client) },
-  { name: 'bundle_get', scope: 'read', annotations: read, input: { id: z.string().min(1).describe(d('bundleId')) }, run: (client, args) => ops.getBundle(client, s(args.id)) },
-  { name: 'bundle_preview', scope: 'read', annotations: read, input: { id: z.string().min(1).describe(d('bundleId')) }, run: (client, args) => ops.previewBundle(client, s(args.id)) },
+  { name: 'bundles_list', scope: 'read', capabilities: ['bundles:read'], annotations: read, input: {}, run: client => ops.listBundles(client) },
+  { name: 'bundle_get', scope: 'read', capabilities: ['bundles:read'], annotations: read, input: { id: z.string().min(1).describe(d('bundleId')) }, run: (client, args) => ops.getBundle(client, s(args.id)) },
+  { name: 'bundle_preview', scope: 'read', capabilities: ['bundles:read'], annotations: read, input: { id: z.string().min(1).describe(d('bundleId')) }, run: (client, args) => ops.previewBundle(client, s(args.id)) },
   {
-    name: 'bundle_create', scope: 'write', annotations: write,
+    name: 'bundle_create', scope: 'write', capabilities: ['bundles:write'], annotations: write,
     input: { name: z.string().min(1).max(200), feedIds: z.array(z.string()).max(200).describe(d('bundleFeedsOrdered')), itemLimit: z.number().int().min(10).max(2000).optional(), dedupe: bundleDedupe, itemFilter: bundleFilter, dryRun },
     run: (client, args) => { const { dryRun: _dryRun, ...input } = args; return ops.createBundle(client, input as never); },
   },
   {
-    name: 'bundle_update', scope: 'write', annotations: write,
+    name: 'bundle_update', scope: 'write', capabilities: ['bundles:write'], annotations: write,
     input: {
       id: z.string().min(1).describe(d('bundleId')), name: z.string().min(1).max(200).optional(), feedIds: z.array(z.string()).max(200).optional().describe(d('bundleFeeds')),
       addFeedIds: z.array(z.string()).max(200).optional().describe(d('bundleAddFeeds')), itemLimit: z.number().int().min(10).max(2000).optional(), dedupe: bundleDedupe, itemFilter: bundleFilter, dryRun,
     },
     run: (client, args) => { const { id: bundleId, dryRun: _dryRun, ...changes } = args; return ops.updateBundle(client, s(bundleId), changes as never); },
   },
-  { name: 'bundle_delete', scope: 'write', annotations: destructive, input: { id: z.string().min(1).describe(d('bundleId')), confirm, dryRun }, confirm: () => true, run: (client, args) => ops.deleteBundle(client, s(args.id)) },
-  { name: 'imports_list', scope: 'read', annotations: read, input: {}, run: client => ops.listImports(client) },
+  { name: 'bundle_delete', scope: 'write', capabilities: ['bundles:delete'], annotations: destructive, input: { id: z.string().min(1).describe(d('bundleId')), confirm, dryRun }, confirm: () => true, run: (client, args) => ops.deleteBundle(client, s(args.id)) },
+  { name: 'imports_list', scope: 'read', capabilities: ['jobs:read'], annotations: read, input: {}, run: client => ops.listImports(client) },
   {
-    name: 'import_create', scope: 'write', annotations: write,
+    name: 'import_create', scope: 'write', capabilities: ['jobs:write'], annotations: write,
     input: {
       urls: z.array(z.string().url()).min(1).max(100).describe(d('importUrls')), sourceType: z.enum(['website', 'rss']).optional(),
       intervalMinutes: z.number().int().min(5).max(1440).optional(), translationMode: z.enum(['original', 'translated', 'bilingual']).optional(), targetLanguage, translationProvider,
@@ -258,11 +261,14 @@ const text = (value: unknown, isError = false): CallToolResult => ({ content: [{
 
 export function createMcpServer(launch: Omit<McpLaunch, 'warn'>): McpServer {
   const server = new McpServer({ name: 'feedlantern', version: CLI_VERSION }, { instructions: t('mcp.instructions') });
+  const granted = launch.capabilities ? new Set(launch.capabilities) : null;
   for (const tool of tools) {
     if (launch.readOnly && tool.scope !== 'read') continue;
+    if (granted && tool.capabilities?.length && tool.capabilities.some(cap => !granted.has(cap))) continue;
+    const capNote = tool.capabilities?.length ? `Required capabilities: ${tool.capabilities.join(', ')}.` : '';
     server.registerTool(tool.name, {
       title: t(`mcp.tool.${tool.name}.title`),
-      description: [t(`mcp.tool.${tool.name}`), tool.scope === 'write' ? t('mcp.needsWrite') : '', tool.confirm ? t('mcp.needsConfirm') : ''].filter(Boolean).join('\n\n'),
+      description: [t(`mcp.tool.${tool.name}`), capNote, tool.scope === 'write' ? t('mcp.needsWrite') : '', tool.confirm ? t('mcp.needsConfirm') : ''].filter(Boolean).join('\n\n'),
       inputSchema: tool.input,
       annotations: { title: t(`mcp.tool.${tool.name}.title`), ...tool.annotations },
     }, async (args: Record<string, unknown>) => {
@@ -284,7 +290,19 @@ export function createMcpServer(launch: Omit<McpLaunch, 'warn'>): McpServer {
 export async function serveStdio(launch: McpLaunch): Promise<void> {
   if (!launch.connection.url) launch.warn(t('config.noUrl'));
   else if (!launch.connection.token) launch.warn(t('config.noToken'));
-  const server = createMcpServer(launch);
+  let capabilities = launch.capabilities;
+  // For fine-grained tokens (`policy !== null`), hide tools whose required capabilities are missing.
+  // Legacy coarse tokens (`policy === null`) keep all tools registered so existing behavior is unchanged.
+  if (!capabilities && launch.connection.url && launch.connection.token) {
+    try {
+      const probe = new FeedLanternClient({ url: launch.connection.url, token: launch.connection.token, workspaceUser: launch.workspaceUser, timeoutMs: 5_000 });
+      const info = await probe.currentToken();
+      if (info.policy !== null && Array.isArray(info.effectiveCapabilities)) {
+        capabilities = info.effectiveCapabilities;
+      }
+    } catch { /* fall back to full registration; server enforces every call */ }
+  }
+  const server = createMcpServer({ ...launch, capabilities });
   const transport = new StdioServerTransport();
   const closed = new Promise<void>(resolve => { server.server.onclose = resolve; });
   process.stdin.once('end', () => { void server.close(); });

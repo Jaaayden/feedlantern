@@ -22,7 +22,7 @@ export interface Io {
   /** Runs the MCP server on stdio until the client disconnects. */
   serveMcp?(options: McpLaunch): Promise<void>;
 }
-export interface McpLaunch { connection: Connection; workspaceUser?: string; timeoutMs?: number; readOnly: boolean; warn(message: string): void }
+export interface McpLaunch { connection: Connection; workspaceUser?: string; timeoutMs?: number; readOnly: boolean; capabilities?: readonly string[]; warn(message: string): void }
 
 type Option = { type: 'string' | 'boolean'; short?: string; multiple?: boolean };
 type Values = Record<string, string | boolean | string[] | undefined>;

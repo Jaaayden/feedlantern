@@ -1,4 +1,5 @@
-import { API_TOKEN_MAX_DAYS, tokenAllowedRoute } from './api-tokens.js';
+import { API_TOKEN_GRACE_OPTIONS, API_TOKEN_MAX_DAYS, API_TOKEN_MAX_REMIND_DAYS, isTokenSelfRoute, routeCapability, tokenAllowedRoute } from './api-tokens.js';
+import { CAPABILITIES, TOKEN_POLICY_MAX_IDS } from '../shared/token-policy.js';
 import { API_ERROR_CODES, BUNDLE_DEDUPE_MODES, BUNDLE_DEDUPE_PREFER, BUNDLE_DEDUPE_WINDOW, BUNDLE_ITEM_LIMIT, BUNDLE_MAX_FEEDS, ITEM_FILTER_MATCHES } from '../shared/types.js';
 import { NETWORK_LIMITS } from '../shared/network-rules.js';
 import { PUBMED_DEFAULT_LIMIT, PUBMED_LIMITS, PUBMED_QUERY_MAX } from '../shared/pubmed.js';
@@ -10,8 +11,8 @@ import { locales } from '../shared/i18n.js';
  * so add the operation below whenever you add a route.
  */
 type Schema = Record<string, unknown>;
-/** public: no login; session: browser session only; auto: a token works too (read scope for GET, write otherwise). */
-type Access = 'public' | 'session' | 'auto';
+/** public: no login; session: browser session only; token: Bearer token only; auto: a token works too (read scope for GET, write otherwise). */
+type Access = 'public' | 'session' | 'token' | 'auto';
 interface Operation {
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   /** Fastify route syntax, e.g. `/api/feeds/:id`. */
@@ -54,11 +55,12 @@ const schemas: Record<string, Schema> = {
     translation: object({ pending: int(), running: int(), failed: int() }, ['pending','running','failed']), fetching: int(),
   }, ['days','recordingSince','updatedAt','totals','daily','translation','fetching']),
   Error: object({
-    code: str({ enum: [...API_ERROR_CODES], description: 'Stable, machine-readable error code; scripts should branch on it. token_read_only: a read token tried to write; token_not_allowed: a token called an endpoint reserved for browser sessions; source_not_feed: the source returned a web page (often a bot check) or an unusual status instead of RSS/Atom; pubmed_query_invalid: a PubMed query that cannot be sent; the rest follow the HTTP status' }),
+    code: str({ enum: [...API_ERROR_CODES], description: 'Stable, machine-readable error code; scripts should branch on it. token_read_only: a legacy read token tried to write; token_not_allowed: a token called an endpoint reserved for browser sessions; permission_denied: a fine-grained token lacks requiredPermission; scope_denied: resource or workspace is outside the token policy; source_not_feed: the source returned a web page (often a bot check) or an unusual status instead of RSS/Atom; pubmed_query_invalid: a PubMed query that cannot be sent; the rest follow the HTTP status' }),
     message: str({ description: 'Error message for people, in the reader\'s language; may change between versions' }),
     error: str({ description: 'Same as message (kept for older clients)' }),
     messageKey: str({ description: 'Message catalog key of the text, e.g. error.feedNotFound; with params, lets a client show the message in its own language', examples: ['error.feedNotFound'] }),
     params: { type: 'object', description: 'Values filled into the message, when it has any' },
+    requiredPermission: str({ enum: [...CAPABILITIES], description: 'Present when code is permission_denied' }),
   }, ['code', 'message', 'error']),
   Ok: object({ ok: { const: true } }, ['ok']),
   AuthState: object({
@@ -66,13 +68,30 @@ const schemas: Record<string, Schema> = {
     locale: nullable(str({ enum: [...locales], description: 'Interface language chosen by the account; null follows the browser' })),
     defaultLocale: str({ enum: [...locales], description: 'The instance\'s fallback language (DEFAULT_LOCALE)' }),
     csrfToken: str({ description: 'Only for browser sessions; cookie-session writes must send it in the X-CSRF-Token header' }),
-    tokenScope: str({ enum: ['read', 'write'], description: 'The token\'s scope, when called with an access token' }),
+    tokenScope: str({ enum: ['read', 'write'], description: 'The token\'s compatibility scope, when called with an access token' }),
+    tokenCapabilities: array(str({ enum: [...CAPABILITIES] }), { description: 'Effective capabilities of the calling access token' }),
   }, ['setupRequired', 'authenticated', 'version']),
+  TokenPolicy: object({
+    capabilities: array(str({ enum: [...CAPABILITIES] })),
+    feedIds: nullable(array(str(), { maxItems: TOKEN_POLICY_MAX_IDS, description: 'null means all feeds; [] means no feeds' })),
+    bundleIds: nullable(array(str(), { maxItems: TOKEN_POLICY_MAX_IDS, description: 'null means all bundles; [] means no bundles' })),
+    workspaceIds: nullable(array(str(), { maxItems: TOKEN_POLICY_MAX_IDS, description: 'null means the owner\'s workspace only; cross-workspace admin access requires explicit workspace IDs' })),
+  }, ['capabilities', 'feedIds', 'bundleIds', 'workspaceIds']),
   ApiToken: object({
     id: str(), name: str(), scope: str({ enum: ['read', 'write'] }), prefix: str({ description: 'First characters of the token, to recognize it', examples: ['fl_Ab12Cd34'] }),
     createdAt: dateTime, expiresAt: nullable(dateTime), lastUsedAt: nullable(dateTime),
+    description: str(), enabled: bool, policy: nullable(ref('TokenPolicy')),
+    effectiveCapabilities: array(str({ enum: [...CAPABILITIES] })),
+    remindDays: nullable(int({ minimum: 1, maximum: API_TOKEN_MAX_REMIND_DAYS })),
+    rotatingUntil: nullable(dateTime), lastIp: nullable(str()), requestCount: int(),
     usage24h: object({ calls: int(), failures: int({ description: 'Calls with status ≥ 400' }) }, ['calls', 'failures'], { description: 'Calls in the last 24 hours (returned by the list endpoint)' }),
   }, ['id', 'name', 'scope', 'prefix', 'createdAt', 'expiresAt', 'lastUsedAt']),
+  ApiTokenAuditEntry: object({
+    id: int(), at: dateTime, tokenId: str(), tokenName: str(), tokenPrefix: str(),
+    action: str({ enum: ['created', 'updated', 'disabled', 'enabled', 'rotated', 'revoked', 'expiry_reminded'] }),
+    summary: str(),
+  }, ['id', 'at', 'tokenId', 'tokenName', 'tokenPrefix', 'action', 'summary']),
+  ApiTokenAuditPage: object({ items: array(ref('ApiTokenAuditEntry')) }, ['items']),
   ApiTokenCall: object({
     id: int(), tokenId: str(), tokenName: str(), tokenPrefix: str({ description: 'First characters of the token; the full token is never logged' }), at: dateTime,
     method: str(), route: nullable(str({ description: 'Route template such as /api/feeds/:id; the raw path and query are never logged. null when no endpoint matched', examples: ['/api/feeds/:id'] })),
@@ -83,9 +102,23 @@ const schemas: Record<string, Schema> = {
   }, ['calls', 'nextCursor', 'retentionDays', 'perTokenLimit']),
   ApiTokenInput: object({
     name: str({ minLength: 1, maxLength: 100 }),
-    scope: str({ enum: ['read', 'write'], description: 'read can only call GET; write can call every endpoint open to tokens' }),
+    description: str({ maxLength: 200 }),
+    scope: str({ enum: ['read', 'write'], description: 'Legacy scope; ignored (stored as write) when policy is provided' }),
+    policy: nullable(ref('TokenPolicy')),
+    remindDays: nullable(int({ minimum: 1, maximum: API_TOKEN_MAX_REMIND_DAYS })),
     expiresInDays: nullable(int({ minimum: 1, maximum: API_TOKEN_MAX_DAYS, description: 'Omitted or null means the token never expires' })),
-  }, ['name', 'scope']),
+  }, ['name']),
+  ApiTokenUpdate: object({
+    name: str({ minLength: 1, maxLength: 100 }),
+    description: str({ maxLength: 200 }),
+    enabled: bool,
+    policy: nullable(ref('TokenPolicy')),
+    remindDays: nullable(int({ minimum: 1, maximum: API_TOKEN_MAX_REMIND_DAYS })),
+    expiresInDays: nullable(int({ minimum: 1, maximum: API_TOKEN_MAX_DAYS })),
+  }),
+  ApiTokenRotateInput: object({
+    graceSeconds: int({ enum: [...API_TOKEN_GRACE_OPTIONS], default: 0, description: 'How long the old secret keeps working (0 = immediate invalidation)' }),
+  }),
   ApiTokenCreated: object({ token: ref('ApiToken'), secret: str({ description: 'The full token, returned only this once', pattern: '^fl_[A-Za-z0-9_-]{43}$' }) }, ['token', 'secret']),
   UserSummary: object({
     id: str(), username: str(), role: str({ enum: ['admin', 'user'] }), enabled: bool, createdAt: dateTime, updatedAt: dateTime,
@@ -162,7 +195,7 @@ const schemas: Record<string, Schema> = {
   }, ['severity', 'detectedAt', 'checkedAt', 'itemCount', 'baselineSamples', 'reasons'], { description: 'Rule-health warning or optional-field notice; the fetch itself still counts as successful' }),
   RulePreview: object({ count: int(), items: array(ref('ExtractedItem'), { maxItems: 5 }), error: str({ description: 'Why nothing was extracted' }) }, ['count', 'items']),
   RuleRedetectResult: object({ current: ref('RulePreview'), detection: ref('DetectionResult') }, ['current', 'detection']),
-  FeedPayload: object({ feed: ref('Feed'), feedUrl: str({ format: 'uri', description: 'RSS address including its secret key' }) }, ['feed', 'feedUrl']),
+  FeedPayload: object({ feed: ref('Feed'), feedUrl: str({ format: 'uri', description: 'RSS address including its secret key; omitted when a fine-grained token lacks links:read' }) }, ['feed']),
   BundleDedupe: object({
     mode: str({ enum: [...BUNDLE_DEDUPE_MODES], description: 'off: keep every item · link: same link after the usual normalisation (the default, how bundles always worked) · url: also ignore tracking parameters (utm_*, fbclid, gclid, spm, ref…), http/https, www., a trailing slash and parameter order · title: url, or the same normalised title (case, spaces, full-width forms and punctuation ignored)' }),
     windowDays: nullable(int({ minimum: BUNDLE_DEDUPE_WINDOW.min, maximum: BUNDLE_DEDUPE_WINDOW.max, description: 'Only with mode title: items with the same title are duplicates only when published at most this many days apart. null: no limit. Ignored (stored as null) for the other modes' })),
@@ -196,7 +229,7 @@ const schemas: Record<string, Schema> = {
     }, ['kept', 'merged'])),
     listLimit: int({ description: 'The lists above are cut to this many entries; the counts are exact' }), filterTimedOut: bool,
   }, ['members', 'candidates', 'filtered', 'merged', 'overLimit', 'output', 'items', 'filteredItems', 'groups', 'listLimit']),
-  BundlePayload: object({ bundle: ref('Bundle'), bundleUrl: str({ format: 'uri', description: 'Bundle RSS address including its secret key; replace .xml with .atom or .json for Atom / JSON Feed' }) }, ['bundle', 'bundleUrl']),
+  BundlePayload: object({ bundle: ref('Bundle'), bundleUrl: str({ format: 'uri', description: 'Bundle RSS address including its secret key; omitted when a fine-grained token lacks links:read. Replace .xml with .atom or .json for Atom / JSON Feed' }) }, ['bundle']),
   FeedDetail: { allOf: [ref('FeedPayload'), ref('OutputStatus'), object({ items: array(ref('FeedItem')) }, ['items'])] },
   FetchLogPage: object({ logs: array({ type: 'object' }), nextCursor: nullable(str()), retentionDays: int(), maxEntries: int({ description: 'Most finished entries kept per feed; consecutive identical runs share one entry' }) }, ['logs', 'nextCursor', 'retentionDays', 'maxEntries']),
   NetworkProfileInput: object({
@@ -272,14 +305,17 @@ const operations: Operation[] = [
       { name: 'cursor', schema: str(), description: 'nextCursor of the previous page' },
       { name: 'limit', schema: int({ minimum: 1, maximum: 100, default: 20 }) },
     ], response: ref('ApiTokenCallPage') },
-  { method: 'GET', path: '/api/tokens/current', tag: 'tokens', summary: 'Current access token', description: 'Only callable with an access token (a browser session gets 400): returns the calling token\'s name, scope, expiry and number of calls in the last 24 hours.', response: ref('ApiToken') },
-  { method: 'GET', path: '/api/tokens/current/logs', tag: 'tokens', summary: 'Call log of the current access token', description: 'Only callable with an access token (a browser session gets 400); returns only this token\'s own records.', query: [
+  { method: 'GET', path: '/api/tokens/current', tag: 'tokens', summary: 'Current access token', access: 'token', description: 'Only callable with an access token (a browser session gets 400): returns the calling token\'s name, scope, policy, effectiveCapabilities, expiry and number of calls in the last 24 hours.', response: ref('ApiToken') },
+  { method: 'GET', path: '/api/tokens/current/logs', tag: 'tokens', summary: 'Call log of the current access token', access: 'token', description: 'Only callable with an access token (a browser session gets 400); returns only this token\'s own records.', query: [
     { name: 'status', schema: str({ enum: ['success', 'denied', 'error'] }), description: 'success: status < 400; denied: 401, 403, 429; error: any other ≥ 400' },
     { name: 'cursor', schema: str(), description: 'nextCursor of the previous page' },
     { name: 'limit', schema: int({ minimum: 1, maximum: 100, default: 20 }) },
   ], response: ref('ApiTokenCallPage') },
-  { method: 'POST', path: '/api/tokens', tag: 'tokens', summary: 'Create an access token', description: 'The full token appears only once, in this response; up to 50 per account. You can only create tokens for yourself.', body: ref('ApiTokenInput'), response: ref('ApiTokenCreated') },
-  { method: 'DELETE', path: '/api/tokens/:id', tag: 'tokens', summary: 'Revoke an access token', description: 'You can only revoke your own tokens; their call log is deleted too.', response: ok },
+  { method: 'GET', path: '/api/tokens/audit', tag: 'tokens', summary: 'Token authorization change history', access: 'session', description: 'Redacted history of token creations, edits, pauses, rotations, revocations and expiry reminders; kept even after a token is revoked.', workspace: true, response: ref('ApiTokenAuditPage') },
+  { method: 'POST', path: '/api/tokens', tag: 'tokens', summary: 'Create an access token', access: 'session', description: 'The full token appears only once, in this response; up to 50 per account. You can only create tokens for yourself.', body: ref('ApiTokenInput'), response: ref('ApiTokenCreated') },
+  { method: 'PATCH', path: '/api/tokens/:id', tag: 'tokens', summary: 'Update an access token in place', access: 'session', description: 'Updates name, description, enabled state, expiry, reminder days, or policy without changing the secret. Disabling or changing policy ends any active rotation grace window.', body: ref('ApiTokenUpdate'), response: ref('ApiToken') },
+  { method: 'POST', path: '/api/tokens/:id/rotate', tag: 'tokens', summary: 'Rotate an access token secret', access: 'session', description: 'Generates a new secret (returned once) with an optional grace window (0, 3600 or 86400 seconds) for the previous secret.', body: ref('ApiTokenRotateInput'), response: ref('ApiTokenCreated') },
+  { method: 'DELETE', path: '/api/tokens/:id', tag: 'tokens', summary: 'Revoke an access token', access: 'session', description: 'You can only revoke your own tokens; their call log is deleted too, while redacted audit entries remain.', response: ok },
   // Users
   { method: 'GET', path: '/api/users', tag: 'users', summary: 'List users with statistics', admin: true, response: array(ref('UserSummary')) },
   { method: 'POST', path: '/api/users', tag: 'users', summary: 'Create a regular user', admin: true, body: object({ username: str(), password: str({ minLength: 8 }) }, ['username', 'password']), response: ref('UserSummary') },
@@ -394,9 +430,10 @@ export function documentedRoutes(): string[] {
   return operations.map(op => `${op.method} ${op.path}`);
 }
 
-/** How a route may be called: `public`, `session` (browser login only), or the token scope it needs. */
-export function routeAccess(op: Pick<Operation, 'method' | 'path' | 'access'>): 'public' | 'session' | 'read' | 'write' {
+/** How a route may be called: `public`, `session` (browser login only), `token` (Bearer only), or the legacy token scope it needs. */
+export function routeAccess(op: Pick<Operation, 'method' | 'path' | 'access'>): 'public' | 'session' | 'token' | 'read' | 'write' {
   if (op.access === 'public') return 'public';
+  if (op.access === 'token' || isTokenSelfRoute(op.method, op.path)) return 'token';
   if (op.access === 'session' || !tokenAllowedRoute(op.method, op.path)) return 'session';
   return op.method === 'GET' ? 'read' : 'write';
 }
@@ -408,6 +445,7 @@ export function buildOpenApi(origin: string, version: string): Record<string, un
   for (const op of operations) {
     const path = op.path.replace(/:([A-Za-z]+)/g, '{$1}');
     const access = routeAccess(op);
+    const capability = routeCapability(op.method, op.path);
     const pathParams = [...op.path.matchAll(/:([A-Za-z]+)/g)].map(([, name]) => ({ name, in: 'path', required: true, schema: op.params?.[name] ?? str() }));
     const parameters = [
       ...pathParams,
@@ -416,7 +454,11 @@ export function buildOpenApi(origin: string, version: string): Record<string, un
     ];
     const notes = [
       op.description,
-      !tokenAllowedRoute(op.method, op.path) ? '**Browser sessions only**: calls with an access token get 403.' : access === 'read' ? 'Access tokens: read or write scope.' : access === 'write' ? 'Access tokens: write scope; read tokens get 403.' : undefined,
+      access === 'session' ? '**Browser sessions only**: calls with an access token get 403.'
+        : access === 'token' ? '**Access tokens only**: calls from a browser session get 400.'
+        : access === 'read' ? `Access tokens: legacy read/write scope, or capability \`${capability ?? 'unknown'}\`.`
+        : access === 'write' ? `Access tokens: legacy write scope, or capability \`${capability ?? 'unknown'}\`.`
+        : undefined,
       op.admin ? 'Administrators only.' : undefined,
       op.bodyLimit ? `Request bodies up to ${op.bodyLimit}.` : undefined,
     ].filter(Boolean);
@@ -430,12 +472,13 @@ export function buildOpenApi(origin: string, version: string): Record<string, un
       responses: {
         200: { description: 'OK', content: { 'application/json': { schema: op.response ?? ok } } },
         ...(access === 'public' ? {} : { 401: errorResponse('Not signed in, or the token is invalid or expired') }),
-        ...(access !== 'public' ? { 403: errorResponse('Forbidden: CSRF check failed, missing permission, a read-only token tried to write, or a token called a browser-only endpoint') } : {}),
+        ...(access !== 'public' ? { 403: errorResponse('Forbidden: CSRF check failed, missing permission/capability, resource out of scope, a read-only token tried to write, or a token called a browser-only endpoint') } : {}),
         429: errorResponse('Too many failed attempts'),
       },
-      security: access === 'public' ? [] : access === 'session' ? [{ cookieAuth: [] }] : [{ bearerAuth: [] }, { cookieAuth: [] }],
+      security: access === 'public' ? [] : access === 'session' ? [{ cookieAuth: [] }] : access === 'token' ? [{ bearerAuth: [] }] : [{ bearerAuth: [] }, { cookieAuth: [] }],
       'x-feedlantern-access': access,
       'x-feedlantern-token': tokenAllowedRoute(op.method, op.path) ? (op.method === 'GET' ? 'read' : 'write') : 'forbidden',
+      ...(capability ? { 'x-feedlantern-capability': capability } : {}),
       ...(op.admin ? { 'x-feedlantern-admin': true } : {}),
     };
   }
@@ -445,10 +488,10 @@ export function buildOpenApi(origin: string, version: string): Record<string, un
       title: 'FeedLantern API',
       version,
       description: [
-        'Management API of a self-hosted web-page-to-RSS service. Errors return `{"code": string, "message": string, "error": string, "messageKey": string, "params"?: object}` (see the Error schema): `code` is stable and documented, scripts should branch on it; `message` (and `error`) is in the reader\'s language — the account\'s language, else Accept-Language, else the instance default. Responses are not cached.',
-        '**Access tokens**: create one in Settings → Access tokens and call with `Authorization: Bearer fl_…`. A token has exactly its account\'s permissions and workspace; read tokens can only call GET; token requests need no cookie, `X-FeedLantern` or `X-CSRF-Token`.',
+        'Management API of a self-hosted web-page-to-RSS service. Errors return `{"code": string, "message": string, "error": string, "messageKey": string, "params"?: object, "requiredPermission"?: string}` (see the Error schema): `code` is stable and documented, scripts should branch on it; `message` (and `error`) is in the reader\'s language — the account\'s language, else Accept-Language, else the instance default. Responses are not cached.',
+        '**Access tokens**: create one in Settings → Access tokens and call with `Authorization: Bearer fl_…`. Legacy tokens (`policy: null`) keep their coarse `read`/`write` scope. Fine-grained tokens enforce `x-feedlantern-capability`, `feedIds`, `bundleIds` and `workspaceIds`; private subscription URLs (`feedUrl`/`bundleUrl`) require `links:read`. Token requests need no cookie, `X-FeedLantern` or `X-CSRF-Token`.',
         '**Browser sessions**: cookie-session writes must send `X-FeedLantern: 1` and `X-CSRF-Token`; Host and Origin are checked.',
-        '`x-feedlantern-access` gives each endpoint\'s sign-in requirement: public (no sign-in), session (browser session only), read / write (browser session or a token with that scope). `x-feedlantern-token` gives the token scope needed; forbidden means tokens cannot call it.',
+        '`x-feedlantern-access` gives each endpoint\'s sign-in requirement: public (no sign-in), session (browser session only), token (Bearer token only), read / write (browser session or a token with that scope). `x-feedlantern-token` gives the legacy token scope needed; `x-feedlantern-capability` gives the fine-grained capability needed.',
       ].join('\n\n'),
       license: { name: 'MIT', identifier: 'MIT' },
     },

@@ -43,17 +43,38 @@ export function bundleMembers(store: Store, bundle: Pick<Bundle, 'feedIds'>): Bu
   });
 }
 
+export interface BundleRoutePolicy {
+  canReadLinks(request: FastifyRequest): boolean;
+  bundleAllowed(request: FastifyRequest, bundle: Bundle): boolean;
+  assertBundleAllowed(request: FastifyRequest, bundle: Bundle): void;
+  assertBundleCreateAllowed(request: FastifyRequest): void;
+  assertFeedIdsAllowed(request: FastifyRequest, feedIds: readonly string[]): void;
+}
+
 /**
  * `guard` authenticates the request (CSRF for mutations) and returns the
  * workspace owner; `origin` is the public origin of the current request.
  */
-export function registerBundleRoutes(app: FastifyInstance, store: Store, origin: () => string, guard: (request: FastifyRequest) => string): void {
+export function registerBundleRoutes(
+  app: FastifyInstance,
+  store: Store,
+  origin: () => string,
+  guard: (request: FastifyRequest) => string,
+  policy?: BundleRoutePolicy,
+): void {
   const bundleUrl = (id: string, token: string) => `${origin()}/bundles/${encodeURIComponent(id)}/${encodeURIComponent(token)}.xml`;
-  const payload = (bundle: Bundle): BundlePayload => ({ bundle, bundleUrl: bundleUrl(bundle.id, store.bundles.token(bundle.id)!) });
+  const payload = (bundle: Bundle, includeLink = true): BundlePayload => includeLink
+    ? { bundle, bundleUrl: bundleUrl(bundle.id, store.bundles.token(bundle.id)!) }
+    : { bundle, bundleUrl: undefined as unknown as string };
+  const stripLink = (bundle: Bundle, request: FastifyRequest): BundlePayload => {
+    if (!policy || policy.canReadLinks(request)) return payload(bundle, true);
+    return { bundle } as BundlePayload;
+  };
   const owned = (request: FastifyRequest): Bundle => {
     const owner = guard(request), id = String(asRecord(request.params).id);
     const bundle = store.owns('bundles', id, owner) ? store.bundles.get(id) : null;
     if (!bundle) throw new AppError(404, 'error.bundleNotFound');
+    policy?.assertBundleAllowed(request, bundle);
     return bundle;
   };
 
@@ -63,37 +84,48 @@ export function registerBundleRoutes(app: FastifyInstance, store: Store, origin:
   };
   const previewOf = (feedIds: string[], settings: { itemLimit: number; dedupe?: BundleDedupe; itemFilter?: BundleFilter | null }): BundlePreview => previewBundle(bundleMembers(store, { feedIds }), settings);
 
-  app.get('/api/bundles', async request => store.bundles.list(guard(request)).map(payload));
+  app.get('/api/bundles', async request => {
+    const owner = guard(request);
+    return store.bundles.list(owner)
+      .filter(bundle => !policy || policy.bundleAllowed(request, bundle))
+      .map(bundle => stripLink(bundle, request));
+  });
   app.post('/api/bundles', async request => {
     const owner = guard(request);
+    policy?.assertBundleCreateAllowed(request);
     if (store.bundles.list(owner).length >= 200) throw new AppError(400, 'error.bundleLimit');
     const input = parseBundleInput(request.body) as BundleSettings;
+    policy?.assertFeedIdsAllowed(request, input.feedIds);
     checkFilterBudget(input.feedIds.filter(id => store.owns('feeds', id, owner)), { itemLimit: input.itemLimit ?? BUNDLE_ITEM_LIMIT.default, ...input });
-    return payload(store.bundles.create(input, owner).bundle);
+    return stripLink(store.bundles.create(input, owner).bundle, request);
   });
   // What the output would be with unsaved settings. It changes nothing but is a POST (like the feed output preview), so it needs a write token.
   app.post('/api/bundles/preview', async request => {
     const owner = guard(request);
     const input = parseBundleInput({ name: 'preview', ...asRecord(request.body) }) as BundleSettings;
+    policy?.assertFeedIdsAllowed(request, input.feedIds);
     if (input.feedIds.some(id => !store.owns('feeds', id, owner))) throw new AppError(400, 'error.selectedFeedMissing');
     return previewOf(input.feedIds, { itemLimit: input.itemLimit ?? BUNDLE_ITEM_LIMIT.default, dedupe: input.dedupe, itemFilter: input.itemFilter });
   });
-  app.get('/api/bundles/:id', async request => payload(owned(request)));
+  app.get('/api/bundles/:id', async request => stripLink(owned(request), request));
   app.get('/api/bundles/:id/preview', async request => { const bundle = owned(request); return previewOf(bundle.feedIds, bundle); });
   app.put('/api/bundles/:id', async request => {
     const bundle = owned(request);
     const patch = parseBundleInput(request.body, true, bundle);
+    if (patch.feedIds) policy?.assertFeedIdsAllowed(request, patch.feedIds);
     checkFilterBudget(patch.feedIds ?? bundle.feedIds, { ...bundle, ...patch });
-    return payload(store.bundles.update(bundle.id, patch)!);
+    return stripLink(store.bundles.update(bundle.id, patch)!, request);
   });
   app.post('/api/bundles/:id/feeds', async request => {
     const bundle = owned(request);
-    return payload(store.bundles.addFeeds(bundle.id, parseFeedIds(asRecord(request.body).feedIds))!);
+    const ids = parseFeedIds(asRecord(request.body).feedIds);
+    policy?.assertFeedIdsAllowed(request, ids);
+    return stripLink(store.bundles.addFeeds(bundle.id, ids)!, request);
   });
   app.post('/api/bundles/:id/rotate-token', async request => {
     const bundle = owned(request);
     store.bundles.rotateToken(bundle.id);
-    return payload(store.bundles.get(bundle.id)!);
+    return stripLink(store.bundles.get(bundle.id)!, request);
   });
   app.delete('/api/bundles/:id', async request => {
     store.bundles.delete(owned(request).id);
