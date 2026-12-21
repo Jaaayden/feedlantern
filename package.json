@@ -1,6 +1,6 @@
 {
   "name": "feedlantern",
-  "version": "0.12.5",
+  "version": "0.13.0",
   "private": true,
   "type": "module",
   "description": "A self-hosted visual website-to-RSS builder with private cookie storage.",

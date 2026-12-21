@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.13.0 — 2026-12-20
+
+### 新增功能
+
+- **细粒度 API 令牌权限与资源范围**：新增 26 项独立能力（`feeds:*`、`bundles:*`、`links:read` / `links:rotate`、`preview:run`、`browser:run`、`credentials:*`、`network:*`、`notifications:*`、`settings:*`、`jobs:*`、`statistics:read`、`translations:run`）与 5 个权限预设（`observer`、`refresh`、`editor`、`automation`、`full`）。支持按订阅源（`feedIds`）、聚合订阅（`bundleIds`）与工作区（`workspaceIds`）限定范围；受限令牌自动屏蔽全局管理操作，混入越界资源的批处理在任何写入前整批拒绝。
+- **私有订阅地址保护**：精细令牌未授予 `links:read` 时，列表、详情及聚合响应自动省略 `feedUrl` / `bundleUrl`，批量 `copy` 亦须 `links:read`。
+- **令牌生命周期、审计与到期提醒**：支持原地编辑名称、说明、有效期与策略（旧令牌迁移时展示权限差异），支持暂停/启用、带可选宽限期（`0` / `3600` / `86400` 秒）的密钥轮换（暂停或修改策略立即终止宽限期并中止/关闭关联浏览器会话与后台任务）。新增独立脱敏的授权变更审计表 `api_token_audit`（吊销后保留）以及到期提醒通知（`token.expiring`）。
+- **OpenAPI、CLI 与 MCP 权限发现**：修正 `/api/tokens/current` 与 `/api/tokens/current/logs` 的 OpenAPI `security` 为仅 `bearerAuth`；为所有受控操作补充 `x-feedlantern-capability` 与结构化错误字段 `requiredPermission`（新错误码 `permission_denied` / `scope_denied`，CLI 退出码 3）；细粒度令牌启动 MCP 时自动隐藏不可用工具。
+
+### 升级提示
+
+- 数据库启动时自动从 schema 25 迁移到 **schema 26**（新增 `api_tokens` 策略与生命周期列及 `api_token_audit` 表），升级前请导出完整备份并保存数据卷；迁移后不可直接降级回 v0.12.5。
+- 所有已有旧令牌保持 `policy: null` 与原有 `read` / `write` 契约，不会自动扩权或失效。
+- 服务端与 CLI 同步更新到 `0.13.0`；版本镜像为 `ghcr.io/jaaayden/feedlantern:0.13.0`。
+
 ## v0.12.5 — 2026-12-17
 
 ### 新增功能

@@ -17,7 +17,7 @@ pnpm install --frozen-lockfile && pnpm build
 ```
 
 ```bash
-npm install --global ./packages/cli/feedlantern-cli-0.12.5.tgz
+npm install --global ./packages/cli/feedlantern-cli-0.13.0.tgz
 ```
 
 `npm pack` 生成的 `.tgz` 可以复制到其他机器上用同样的命令安装，安装时会从 npm 下载依赖（MCP SDK 和 zod）。不想全局安装时，在仓库里直接运行打包好的文件：
@@ -42,7 +42,7 @@ CLI 的版本号与服务端保持一致，随服务端一起发布：CLI 0.7.x 
 
 ## 连接与令牌
 
-在网页“设置 → 访问令牌”创建令牌。只查询用 read 令牌；要创建、修改订阅，或运行 `detect`、`preview`、`rss preview`、`pubmed preview`（它们要由服务器访问外部网站），需要 write 令牌。
+在网页“设置 → 访问令牌”创建令牌。兼容旧版只读（`read`）/读写（`write`）令牌，也支持细粒度权限预设（`observer`、`refresh`、`editor`、`automation`、`full`）与按订阅源/聚合/工作区限定范围；未授予 `links:read` 的细粒度令牌不会收到私有 `feedUrl`/`bundleUrl`。缺少权限时服务端返回 `permission_denied`（含 `requiredPermission`）或 `scope_denied`，CLI 退出码为 `3`；使用细粒度令牌启动 `feedlantern mcp` 时会自动隐藏不可用工具。
 
 地址和令牌按以下顺序取值，前面的优先：
 
