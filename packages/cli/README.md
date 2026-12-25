@@ -1,6 +1,6 @@
 # feedlantern-cli
 
-Command line and MCP server for [FeedLantern](https://github.com/Jaaayden/feedlantern), a self-hosted website-to-RSS builder. It drives an instance through its public API with a personal access token, for scripts and AI agents such as Claude Code.
+Command line and MCP server for [FeedLantern](https://github.com/Jaaayden/feedlantern), a self-hosted website-to-RSS builder. It drives an instance through its public API with a personal access token, for scripts and AI agents such as Antigravity and Codex.
 
 ```bash
 feedlantern login --server https://feeds.example.com

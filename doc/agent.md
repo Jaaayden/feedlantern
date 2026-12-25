@@ -1,6 +1,6 @@
 # Agent CLI 与 MCP
 
-`feedlantern` 命令行让脚本和 AI Agent（例如 Claude Code）直接管理 FeedLantern 实例：识别网页、调规则、创建和刷新订阅、查看日志和条目。同一个程序用 `feedlantern mcp` 启动 MCP server，把同一批操作提供给支持 MCP 的客户端。
+`feedlantern` 命令行让脚本和 AI Agent（例如 Antigravity、Codex、Cursor 等）直接管理 FeedLantern 实例：识别网页、调规则、创建和刷新订阅、查看日志和条目。同一个程序用 `feedlantern mcp` 启动 MCP server，把同一批操作提供给支持 MCP 的客户端。
 
 它只通过个人访问令牌调用公开 API（[OpenAPI 文档](development.md#用令牌调用-api)），能做的事与令牌权限完全一致，不会绕过任何限制。
 
@@ -233,23 +233,9 @@ feedlantern pubmed convert feed_123 --query '(Hu wanlong[Author]) AND (The Unive
 - `feedlantern mcp --read-only` 只注册查询类工具，适合配合 read 令牌给 Agent 只读权限。
 - 工具带 MCP 注解（`readOnlyHint`、`destructiveHint`、`idempotentHint`），客户端可据此决定是否需要用户确认。
 
-### 接入 Claude Code
+### 接入支持 MCP 的客户端（通用配置）
 
-```bash
-claude mcp add feedlantern --env FEEDLANTERN_URL=https://feeds.example.com --env FEEDLANTERN_TOKEN=fl_xxxxxxxx -- feedlantern mcp
-```
-
-已经运行过 `feedlantern login` 时可以省略两个 `--env`，MCP server 会读取配置文件。没有全局安装时把最后的命令换成 `node /path/to/feedlantern/packages/cli/dist/feedlantern.js mcp`。只给只读权限时用 read 令牌并加 `--read-only`：
-
-```bash
-claude mcp add feedlantern-readonly --env FEEDLANTERN_URL=https://feeds.example.com --env FEEDLANTERN_TOKEN=fl_xxxxxxxx -- feedlantern mcp --read-only
-```
-
-在 Claude Code 中运行 `/mcp` 可以确认连接状态。Claude Code 也可以不通过 MCP，直接在终端调用 `feedlantern` 命令，JSON 输出和退出码就是为此设计的。
-
-### 接入 Claude Desktop
-
-编辑 `claude_desktop_config.json`（macOS 位于 `~/Library/Application Support/Claude/`，Windows 位于 `%APPDATA%\Claude\`）：
+在支持 stdio MCP 的客户端（如 Antigravity、Codex、Cursor 等）的 MCP 配置文件中加入：
 
 ```json
 {
@@ -266,7 +252,7 @@ claude mcp add feedlantern-readonly --env FEEDLANTERN_URL=https://feeds.example.
 }
 ```
 
-Claude Desktop 找不到全局命令时，把 `command` 改成 `node` 的完整路径，`args` 改成 `["/path/to/feedlantern-cli/dist/feedlantern.js", "mcp"]`。保存后重启 Claude Desktop。
+已经运行过 `feedlantern login` 时可以省略 `env` 字段，MCP server 会读取本地配置文件。只给只读权限时用 read 令牌并在 `args` 中加 `"--read-only"`（即 `["mcp", "--read-only"]`）。客户端找不到全局命令时，把 `command` 改成 `node` 的完整路径，`args` 改成 `["/path/to/feedlantern/packages/cli/dist/feedlantern.js", "mcp"]`。也可以不通过 MCP，直接在终端调用 `feedlantern` 命令，JSON 输出和退出码就是为此设计的。
 
 令牌写在这些配置文件里等同于保存了密码：只在自己的电脑上使用，不要提交到仓库；不再使用时在网页上吊销。
 

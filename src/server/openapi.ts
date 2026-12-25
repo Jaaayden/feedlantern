@@ -493,7 +493,7 @@ export function buildOpenApi(origin: string, version: string): Record<string, un
         '**Browser sessions**: cookie-session writes must send `X-FeedLantern: 1` and `X-CSRF-Token`; Host and Origin are checked.',
         '`x-feedlantern-access` gives each endpoint\'s sign-in requirement: public (no sign-in), session (browser session only), token (Bearer token only), read / write (browser session or a token with that scope). `x-feedlantern-token` gives the legacy token scope needed; `x-feedlantern-capability` gives the fine-grained capability needed.',
       ].join('\n\n'),
-      license: { name: 'MIT', identifier: 'MIT' },
+      license: { name: 'MITNC-1.1', url: 'https://github.com/Jaaayden/feedlantern/blob/main/LICENSE' },
     },
     servers: [{ url: origin }],
     tags: ['auth', 'meta', 'tokens', 'users', 'notifications', 'credentials', 'network-profiles', 'feeds', 'bundles', 'import-jobs', 'settings', 'backups', 'browser'].map(name => ({ name })),

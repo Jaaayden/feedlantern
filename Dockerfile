@@ -9,7 +9,7 @@ RUN pnpm build
 
 FROM node:24-bookworm-slim AS runtime
 LABEL org.opencontainers.image.source="https://github.com/Jaaayden/feedlantern"
-LABEL org.opencontainers.image.licenses="MIT"
+LABEL org.opencontainers.image.licenses="LicenseRef-MITNC-1.1"
 WORKDIR /app
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 RUN npm install --global pnpm@11.25.0 && npm cache clean --force
